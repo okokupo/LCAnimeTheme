@@ -42,9 +42,9 @@
 - (void)doneTapped {
     // List order, so the first selected row is the one that may become the app's default container.
     NSMutableArray<NSString *> *folderNames = [NSMutableArray array];
-    for (NSUInteger i = 0; i < self.containers.count; i++) {
-        NSIndexPath *indexPath = [NSIndexPath indexPathForRow:(NSInteger)i inSection:0];
-        if ([self.tableView isIndexPathSelected:indexPath]) [folderNames addObject:self.containers[i].folderName];
+    NSArray<NSIndexPath *> *selected = [self.tableView.indexPathsForSelectedRows sortedArrayUsingSelector:@selector(compare:)];
+    for (NSIndexPath *indexPath in selected) {
+        if ((NSUInteger)indexPath.row < self.containers.count) [folderNames addObject:self.containers[(NSUInteger)indexPath.row].folderName];
     }
     if (folderNames.count == 0) return;
     void (^confirm)(NSArray<NSString *> *) = self.onConfirm;
