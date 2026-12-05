@@ -2468,14 +2468,21 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
 }
 
 - (void)confirmUninstallEntry:(LCATAppEntry *)entry {
+    // A host that keeps its stock list in sync with disk needs no relaunch, so the hint is dropped there; the official
+    // host keeps the original wording.
+    BOOL hostSyncs = [LCATHostBridge hostSyncsAppListWithDisk];
+    NSString *confirmMessage = hostSyncs
+        ? @"将删除该应用包。如需清理钥匙串或管理多容器，建议使用原版列表。"
+        : @"将删除该应用包。原版列表要重新打开 LiveContainer 才会更新；如需清理钥匙串或管理多容器，建议使用原版列表。";
+    NSString *uninstalledToastFormat = hostSyncs ? @"已卸载「%@」" : @"已卸载「%@」· 原版列表要重新打开 LiveContainer 才更新";
     UIAlertController *al = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"卸载「%@」？", entry.originalName]
-                                                                message:@"将删除该应用包。原版列表要重新打开 LiveContainer 才会更新；如需清理钥匙串或管理多容器，建议使用原版列表。"
+                                                                message:confirmMessage
                                                          preferredStyle:UIAlertControllerStyleAlert];
     [al addAction:[UIAlertAction actionWithTitle:@"仅卸载应用（保留存档）" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         NSError *err = nil;
         if ([LCATHostBridge uninstallEntry:entry deleteContainers:NO error:&err]) {
             [self refreshApps];
-            [LCATToastBannerView showInView:self.view symbolName:@"trash" message:[NSString stringWithFormat:@"已卸载「%@」· 原版列表要重新打开 LiveContainer 才更新", entry.originalName]];
+            [LCATToastBannerView showInView:self.view symbolName:@"trash" message:[NSString stringWithFormat:uninstalledToastFormat, entry.originalName]];
         } else {
             [self showAlertTitle:@"卸载失败" message:err.localizedDescription ?: @"删除失败"];
         }
@@ -2484,7 +2491,7 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
         NSError *err = nil;
         if ([LCATHostBridge uninstallEntry:entry deleteContainers:YES error:&err]) {
             [self refreshApps];
-            [LCATToastBannerView showInView:self.view symbolName:@"trash" message:[NSString stringWithFormat:@"已卸载「%@」· 原版列表要重新打开 LiveContainer 才更新", entry.originalName]];
+            [LCATToastBannerView showInView:self.view symbolName:@"trash" message:[NSString stringWithFormat:uninstalledToastFormat, entry.originalName]];
         } else {
             [self showAlertTitle:@"卸载失败" message:err.localizedDescription ?: @"删除失败"];
         }

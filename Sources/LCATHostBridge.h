@@ -63,6 +63,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)noteNativeListStaleForVisibilityChange;
 + (void)getNativeListStaleUninstallCount:(nullable NSInteger *)uninstalls visibilityChangeCount:(nullable NSInteger *)visibilityChanges;
 + (void)clearNativeListStale;
+// YES only when the host LiveContainer keeps its own stock app list in sync with disk, so nothing done here leaves that
+// list stale and the relaunch warnings above do not apply. Evaluated once per process; NO on the official host.
++ (BOOL)hostSyncsAppListWithDisk;
 
 // Fast & async icon provider (reuses LiveContainer's UIImage +generateIconForBundleURL:style:hasBorder:)
 + (BOOL)isDarkModeIconEnabled;

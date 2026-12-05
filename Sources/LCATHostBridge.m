@@ -841,11 +841,34 @@ static NSArray<NSDictionary *> *LCATApplicationRoots(BOOL secondaryLC) {
     return YES;
 }
 
+// Detected by a string probe rather than a version number: a host that keeps its stock app list in sync with disk posts a
+// dedicated notification from LCAppInfo.setIsHidden:, and that notification name is compiled into the host's
+// LiveContainerSwiftUI binary as a plain C string. The official host has no such notification, hence no such string, so
+// it keeps the stock relaunch warnings untouched.
++ (BOOL)hostSyncsAppListWithDisk {
+    static BOOL cached = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *frameworks = [NSBundle mainBundle].privateFrameworksPath;
+        if (frameworks.length == 0) return;
+        NSString *binary = [frameworks stringByAppendingPathComponent:@"LiveContainerSwiftUI.framework/LiveContainerSwiftUI"];
+        NSData *image = [NSData dataWithContentsOfFile:binary options:NSDataReadingMappedIfSafe error:nil];
+        NSData *needle = [@"LCAppHiddenFlagDidChange" dataUsingEncoding:NSUTF8StringEncoding];
+        if (image.length == 0 || needle.length == 0) return;
+        cached = [image rangeOfData:needle options:0 range:NSMakeRange(0, image.length)].location != NSNotFound;
+    });
+    return cached;
+}
+
 + (void)noteNativeListStaleForUninstall {
+    // Hosts that sync their stock list with disk drop the uninstalled app by themselves: nothing goes stale there.
+    if ([self hostSyncsAppListWithDisk]) return;
     LCATNativeStaleUninstalls += 1;
 }
 
 + (void)noteNativeListStaleForVisibilityChange {
+    // Same hosts: -setIsHidden: on the live LCAppInfo makes them post LCAppHiddenFlagDidChange and re-sort their lists.
+    if ([self hostSyncsAppListWithDisk]) return;
     LCATNativeStaleVisibilityChanges += 1;
 }
 
