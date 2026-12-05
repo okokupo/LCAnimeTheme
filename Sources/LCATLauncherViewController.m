@@ -2001,38 +2001,41 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
                                           children:@[defScript, univScript, legacyScript, importScript]]];
     }
 
-    if (entry.containers.count > 0) {
-        NSMutableArray<UIAction *> *cActs = [NSMutableArray array];
-        for (NSDictionary *c in entry.containers) {
-            if (![c isKindOfClass:NSDictionary.class]) continue;
-            NSString *cname = [c[@"name"] isKindOfClass:NSString.class] ? c[@"name"] : @"容器";
-            NSString *folder = [c[@"folderName"] isKindOfClass:NSString.class] ? c[@"folderName"] : nil;
-            if (folder.length == 0) continue;
-            UIAction *ca = [UIAction actionWithTitle:cname image:[UIImage systemImageNamed:@"shippingbox"] identifier:nil handler:^(UIAction *a) {
-                [weakSelf launchEntryWithOptionalFlash:entry containerUUID:folder forceJIT:nil];
-            }];
-            ca.state = [folder isEqualToString:entry.dataUUID] ? UIMenuElementStateOn : UIMenuElementStateOff;
-            [cActs addObject:ca];
-        }
-        [cActs addObject:[UIAction actionWithTitle:@"绑定外部数据文件夹…"
-                                             image:[UIImage systemImageNamed:@"folder.badge.plus"]
-                                        identifier:nil
-                                           handler:^(UIAction *a) {
-            weakSelf.pendingExternalContainerEntry = entry;
-            UIDocumentPickerViewController *doc = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
-            doc.allowsMultipleSelection = NO;
-            doc.delegate = weakSelf;
-            [weakSelf presentViewController:doc animated:YES completion:nil];
-        }]];
-        if (cActs.count > 0) {
-            NSString *contTitle = entry.containers.count > 1 ? @"切换数据容器启动" : @"数据容器";
-            [fileItems addObject:[UIMenu menuWithTitle:contTitle
-                                                 image:[UIImage systemImageNamed:@"shippingbox"]
-                                            identifier:nil
-                                               options:0
-                                              children:cActs]];
-        }
+    // Always built: LiveContainer creates the default data container lazily on the first launch
+    // (LCAppModel.runApp), so a freshly imported app has zero containers until then.
+    NSMutableArray<UIAction *> *cActs = [NSMutableArray array];
+    for (NSDictionary *c in entry.containers) {
+        if (![c isKindOfClass:NSDictionary.class]) continue;
+        NSString *cname = [c[@"name"] isKindOfClass:NSString.class] ? c[@"name"] : @"容器";
+        NSString *folder = [c[@"folderName"] isKindOfClass:NSString.class] ? c[@"folderName"] : nil;
+        if (folder.length == 0) continue;
+        UIAction *ca = [UIAction actionWithTitle:cname image:[UIImage systemImageNamed:@"shippingbox"] identifier:nil handler:^(UIAction *a) {
+            [weakSelf launchEntryWithOptionalFlash:entry containerUUID:folder forceJIT:nil];
+        }];
+        ca.state = [folder isEqualToString:entry.dataUUID] ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [cActs addObject:ca];
     }
+    if (entry.containers.count == 0) {
+        UIAction *hint = [UIAction actionWithTitle:@"默认容器将在首次启动时创建" image:[UIImage systemImageNamed:@"info.circle"] identifier:nil handler:^(UIAction *a) {}];
+        hint.attributes = UIMenuElementAttributesDisabled;
+        [cActs addObject:hint];
+    }
+    [cActs addObject:[UIAction actionWithTitle:@"绑定外部数据文件夹…"
+                                         image:[UIImage systemImageNamed:@"folder.badge.plus"]
+                                    identifier:nil
+                                       handler:^(UIAction *a) {
+        weakSelf.pendingExternalContainerEntry = entry;
+        UIDocumentPickerViewController *doc = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
+        doc.allowsMultipleSelection = NO;
+        doc.delegate = weakSelf;
+        [weakSelf presentViewController:doc animated:YES completion:nil];
+    }]];
+    NSString *contTitle = entry.containers.count > 1 ? @"切换数据容器启动" : @"数据容器";
+    [fileItems addObject:[UIMenu menuWithTitle:contTitle
+                                         image:[UIImage systemImageNamed:@"shippingbox"]
+                                    identifier:nil
+                                       options:0
+                                      children:cActs]];
 
     UIAction *openData = [UIAction actionWithTitle:@"打开数据文件夹" image:[UIImage systemImageNamed:@"folder"] identifier:nil handler:^(UIAction *a) {
         [weakSelf openDataFolderForEntry:entry];

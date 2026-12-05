@@ -7,6 +7,9 @@ NS_ASSUME_NONNULL_BEGIN
 @interface LCATLauncherViewController : UIViewController
 
 @property (nonatomic) BOOL wasAway;
+// Set while LiveContainer presents a sheet/cover over the launcher (IPA import picker etc.); the entry point
+// refreshes once it goes away, because installs finish after the picker is dismissed.
+@property (nonatomic) BOOL sawPresentedCover;
 
 - (CGFloat)hostTopInset;
 - (void)syncWithHostNavigationGeometry;

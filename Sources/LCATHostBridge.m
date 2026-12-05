@@ -227,13 +227,9 @@ static NSString *LCATSafeString(id val) {
     return [NSString localizedStringWithFormat:fmt, (long long)count];
 }
 
-+ (NSArray<LCATAppEntry *> *)scanInstalledAppsIncludingHidden:(BOOL)includeHidden
-                                                   savedOrder:(nullable NSArray<NSString *> *)savedOrder
-                                                     statsOut:(LCATScanStats **)statsOut {
+// Private (Documents/Applications) + shared (app group LiveContainer/Applications) roots: the exact set scanInstalledApps walks.
+static NSArray<NSDictionary *> *LCATApplicationRoots(BOOL secondaryLC) {
     NSFileManager *fm = NSFileManager.defaultManager;
-    LCATScanStats *stats = [LCATScanStats new];
-    BOOL secondaryLC = [self isSecondaryLiveContainer];
-
     NSMutableArray<NSDictionary *> *roots = [NSMutableArray array];
     NSURL *docs = [fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
     if (!secondaryLC && docs) {
@@ -250,6 +246,47 @@ static NSString *LCATSafeString(id val) {
     if (groupURL) {
         [roots addObject:@{@"url": [groupURL URLByAppendingPathComponent:@"LiveContainer/Applications"], @"shared": @YES}];
     }
+    return roots;
+}
+
++ (NSString *)applicationsFingerprint {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableString *sig = [NSMutableString string];
+    for (NSDictionary *rootInfo in LCATApplicationRoots([self isSecondaryLiveContainer])) {
+        NSURL *root = rootInfo[@"url"];
+        NSDate *mtime = nil;
+        [root getResourceValue:&mtime forKey:NSFileModificationDate error:nil];
+        NSArray<NSURL *> *items = [fm contentsOfDirectoryAtURL:root
+                                                    includingPropertiesForKeys:nil
+                                                       options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                         error:nil];
+        NSMutableArray<NSURL *> *apps = [NSMutableArray array];
+        for (NSURL *url in items) {
+            if ([url.pathExtension.lowercaseString isEqualToString:@"app"]) [apps addObject:url];
+        }
+        [apps sortUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+            return [a.path compare:b.path];
+        }];
+        [sig appendFormat:@"[%@:%lld:%lu]", [rootInfo[@"shared"] boolValue] ? @"S" : @"P",
+         (long long)(mtime.timeIntervalSince1970 * 10), (unsigned long)items.count];
+        for (NSURL *app in apps) {
+            // LCAppInfo.plist is (re)written only when an install finishes or metadata changes: the "install done" signal.
+            NSDate *metaDate = nil;
+            [[app URLByAppendingPathComponent:@"LCAppInfo.plist"] getResourceValue:&metaDate forKey:NSFileModificationDate error:nil];
+            [sig appendFormat:@"%lld,", metaDate ? (long long)(metaDate.timeIntervalSince1970 * 10) : 0LL];
+        }
+    }
+    return sig;
+}
+
++ (NSArray<LCATAppEntry *> *)scanInstalledAppsIncludingHidden:(BOOL)includeHidden
+                                                   savedOrder:(nullable NSArray<NSString *> *)savedOrder
+                                                     statsOut:(LCATScanStats **)statsOut {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    LCATScanStats *stats = [LCATScanStats new];
+    BOOL secondaryLC = [self isSecondaryLiveContainer];
+
+    NSArray<NSDictionary *> *roots = LCATApplicationRoots(secondaryLC);
 
     NSMutableArray<LCATAppEntry *> *entries = [NSMutableArray array];
     NSMutableSet<NSString *> *seenPaths = [NSMutableSet set];

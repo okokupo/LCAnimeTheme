@@ -52,6 +52,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSArray<LCATAppEntry *> *)scanInstalledAppsIncludingHidden:(BOOL)includeHidden
                                                    savedOrder:(nullable NSArray<NSString *> *)savedOrder
                                                      statsOut:(LCATScanStats * _Nullable * _Nullable)statsOut;
+// Stat-only fingerprint of LiveContainer's Applications folders + each app's LCAppInfo.plist mtime (no plist parsing).
+// Changes whenever an app is installed / replaced / removed / gets its metadata rewritten; drives the live refresh.
++ (NSString *)applicationsFingerprint;
 
 // Fast & async icon provider (reuses LiveContainer's UIImage +generateIconForBundleURL:style:hasBorder:)
 + (BOOL)isDarkModeIconEnabled;

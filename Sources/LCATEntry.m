@@ -103,6 +103,24 @@ static UIViewController *LCATFindMyAppsHostController(UIViewController *vc) {
     return nil;
 }
 
+static BOOL LCATLiveAppsChangedSinceLastProbe(void) {
+    static CFTimeInterval lastProbeAt = 0;
+    static NSString *lastFingerprint = nil;
+
+    // At most one stat-only probe per second; the first call only captures the baseline.
+    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (lastFingerprint && now - lastProbeAt < 1.0) return NO;
+    lastProbeAt = now;
+    NSString *fingerprint = [LCATHostBridge applicationsFingerprint];
+    if (!lastFingerprint) {
+        lastFingerprint = fingerprint;
+        return NO;
+    }
+    if ([fingerprint isEqualToString:lastFingerprint]) return NO;
+    lastFingerprint = fingerprint;
+    return YES;
+}
+
 static void LCATDiscoveryTick(void) {
     if (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return;
 
@@ -193,12 +211,25 @@ static void LCATDiscoveryTick(void) {
         }
     }
 
+    // LiveContainer installs an IPA through a presented document picker + an async install (no navigation push), so
+    // neither wasAway nor didBecomeActive fires: refresh when a presented cover goes away or when the app folders change.
+    BOOL liveAppsChanged = (visibleLaunchers.count > 0) && LCATLiveAppsChangedSinceLastProbe();
+
     for (LCATLauncherViewController *vc in LCATActiveLaunchers) {
         if ([visibleLaunchers containsObject:vc]) {
+            BOOL coverDismissed = NO;
+            if (vc.view.window.rootViewController.presentedViewController) {
+                vc.sawPresentedCover = YES;
+            } else if (vc.sawPresentedCover) {
+                vc.sawPresentedCover = NO;
+                coverDismissed = YES;
+            }
             if (vc.wasAway) {
                 vc.wasAway = NO;
                 [vc refreshApps];
                 if (!LCATMultitaskSuspended) [vc resumeForForeground];
+            } else if (coverDismissed || liveAppsChanged) {
+                [vc refreshApps];
             }
             [vc syncWithHostNavigationGeometry];
         } else {
