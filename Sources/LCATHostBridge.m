@@ -9,6 +9,9 @@
 @implementation LCATScanStats
 @end
 
+@implementation LCATUnusedContainer
+@end
+
 static NSString *LCATCachedLCVersion = nil;
 static NSCache<NSString *, UIImage *> *LCATNativeIconCache = nil;
 static dispatch_queue_t LCATIconWorkQueue = nil;
@@ -19,6 +22,21 @@ static NSInteger LCATNativeStaleVisibilityChanges = 0;
 
 typedef void * (*LCATRawInitIMP)(void *, SEL, __unsafe_unretained NSString *);
 static LCATRawInitIMP LCATOrigAppInfoInitIMP = NULL;
+
+// Error codes of +attachUnusedContainers:toEntry:addedCount:error: (NSError domain "LCATHostBridge").
+typedef NS_ENUM(NSInteger, LCATUnusedContainerError) {
+    LCATUnusedContainerErrorInvalidRequest = 2101,
+    LCATUnusedContainerErrorSharedApp = 2102,
+    LCATUnusedContainerErrorFolderGone = 2103,
+    LCATUnusedContainerErrorAlreadyBound = 2104,
+    LCATUnusedContainerErrorTooMany = 2105,
+    LCATUnusedContainerErrorNoKeychainGroup = 2106,
+    LCATUnusedContainerErrorWriteInfoPlist = 2107,
+    LCATUnusedContainerErrorWriteMeta = 2108,
+};
+
+// SharedModel.keychainAccessGroupCount: both the per-app container limit and the number of assignable keychain groups.
+static const NSUInteger LCATKeychainAccessGroupCount = 128;
 
 // Raw void* trampoline preserves exact ARC +1 consumed/retained semantics of -initWithBundlePath:
 static void *LCATTrackedAppInfoInit(void *selfPtr, SEL _cmd, __unsafe_unretained NSString *bundlePath) {
@@ -593,6 +611,7 @@ static NSArray<NSDictionary *> *LCATApplicationRoots(BOOL secondaryLC) {
     entry.isHidden = hidden;
     // Native changeAppVisibility moves the app between SharedModel.apps / hiddenApps; we only flipped the flag.
     [self noteNativeListStaleForVisibilityChange];
+    LCATNotifyNativeAppListChanged();
     return YES;
 }
 
@@ -625,6 +644,7 @@ static NSArray<NSDictionary *> *LCATApplicationRoots(BOOL secondaryLC) {
     }
     entry.tweakFolder = normalized;
     LCATLog(@"Updated tweakFolder=%@ for %@ (liveSync=%d)", normalized ?: @"None", entry.folderName, syncedLive);
+    LCATNotifyNativeAppListChanged();
     return YES;
 }
 
@@ -658,6 +678,7 @@ static NSArray<NSDictionary *> *LCATApplicationRoots(BOOL secondaryLC) {
     }
     entry.isJITNeeded = jitNeeded || entry.is32Bit;
     LCATLog(@"Updated JIT=%d for %@ (liveSync=%d)", jitNeeded, entry.folderName, syncedLive);
+    LCATNotifyNativeAppListChanged();
     return YES;
 }
 
@@ -690,6 +711,7 @@ static NSArray<NSDictionary *> *LCATApplicationRoots(BOOL secondaryLC) {
     }
     entry.jitLaunchScriptJs = normalized;
     LCATLog(@"Updated jitLaunchScriptJs=%@ for %@ (liveSync=%d)", [self displayLabelForJITScript:normalized], entry.folderName, syncedLive);
+    LCATNotifyNativeAppListChanged();
     return YES;
 }
 
@@ -741,7 +763,14 @@ static NSArray<NSDictionary *> *LCATApplicationRoots(BOOL secondaryLC) {
             if (completion) completion(NO, @"文件夹名不适合作为容器（换一个纯名字的文件夹）");
             return;
         }
-        for (NSDictionary *c in entry.containers) {
+
+        // Base everything on what LCAppInfo.plist holds now, not on this entry's scan-time snapshot: containers made in
+        // LC's own settings since the last scan have to survive the write (the file is what both sides read).
+        NSURL *metaURL = [entry.bundleURL URLByAppendingPathComponent:@"LCAppInfo.plist"];
+        NSMutableDictionary *meta = [[NSDictionary dictionaryWithContentsOfURL:metaURL] mutableCopy] ?: [NSMutableDictionary dictionary];
+        NSArray<NSDictionary *> *diskContainers = [meta[@"LCContainers"] isKindOfClass:NSArray.class] ? meta[@"LCContainers"] : nil;
+        NSArray<NSDictionary *> *currentContainers = diskContainers ?: entry.containers;
+        for (NSDictionary *c in currentContainers) {
             if ([LCATSafeString(c[@"folderName"]) isEqualToString:folderName]) {
                 if (completion) completion(NO, @"该文件夹已绑定过此应用");
                 return;
@@ -762,7 +791,7 @@ static NSArray<NSDictionary *> *LCATApplicationRoots(BOOL secondaryLC) {
             NSMutableSet<NSNumber *> *used = [NSMutableSet set];
             NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
             NSURL *dataRoot = [docs URLByAppendingPathComponent:@"Data/Application"];
-            for (NSDictionary *c in entry.containers) {
+            for (NSDictionary *c in currentContainers) {
                 NSString *f = LCATSafeString(c[@"folderName"]);
                 if (!f.length || !LCATIsSafeRelativePath(f)) continue;
                 NSDictionary *ci = [NSDictionary dictionaryWithContentsOfURL:[dataRoot URLByAppendingPathComponent:[NSString stringWithFormat:@"%@/LCContainerInfo.plist", f]]];
@@ -786,7 +815,7 @@ static NSArray<NSDictionary *> *LCATApplicationRoots(BOOL secondaryLC) {
             if ([n isKindOfClass:NSString.class] && n.length) name = n;
         }
 
-        NSMutableArray<NSDictionary *> *containers = [entry.containers mutableCopy] ?: [NSMutableArray array];
+        NSMutableArray<NSDictionary *> *containers = [currentContainers mutableCopy] ?: [NSMutableArray array];
         [containers addObject:@{@"folderName": folderName, @"name": name, @"bookmarkData": bookmark}];
 
         BOOL syncedLive = NO;
@@ -800,13 +829,13 @@ static NSArray<NSDictionary *> *LCATApplicationRoots(BOOL secondaryLC) {
             }
         }
 
-        NSURL *metaURL = [entry.bundleURL URLByAppendingPathComponent:@"LCAppInfo.plist"];
-        NSMutableDictionary *meta = [[NSDictionary dictionaryWithContentsOfURL:metaURL] mutableCopy] ?: [NSMutableDictionary dictionary];
+        // The live sync above may have saved the live objects: take the file as it is now, so nothing in it is lost.
+        NSMutableDictionary *latest = [[NSDictionary dictionaryWithContentsOfURL:metaURL] mutableCopy];
+        if (latest.count > 0) meta = latest;
         meta[@"LCContainers"] = containers;
-        BOOL setDefault = (entry.dataUUID.length == 0);
+        BOOL setDefault = (LCATSafeString(meta[@"LCDataUUID"]).length == 0);
         if (setDefault) {
             meta[@"LCDataUUID"] = folderName;   // LC: only becomes default when the app has no data folder yet
-            entry.dataUUID = folderName;
         }
         NSData *data = [NSPropertyListSerialization dataWithPropertyList:meta format:NSPropertyListBinaryFormat_v1_0 options:0 error:&err];
         if (!data || ![data writeToURL:metaURL options:NSDataWritingAtomic error:&err]) {
@@ -814,11 +843,342 @@ static NSArray<NSDictionary *> *LCATApplicationRoots(BOOL secondaryLC) {
             return;
         }
         entry.containers = containers;
+        if (setDefault) {
+            // Keep the live LCAppInfo objects (when this module tracks them) on the same default container as the file.
+            entry.dataUUID = folderName;
+            SEL dataSel = NSSelectorFromString(@"setDataUUID:");
+            for (id infoObj in [self liveAppInfosMatchingEntry:entry]) {
+                if ([infoObj respondsToSelector:dataSel]) {
+                    @try {
+                        ((void (*)(id, SEL, id))objc_msgSend)(infoObj, dataSel, folderName);
+                    } @catch (__unused NSException *ex) {}
+                }
+            }
+        }
         LCATLog(@"Bound external container %@ for %@ (liveSync=%d, default=%d)", folderName, entry.folderName, syncedLive, setDefault);
+        LCATNotifyNativeAppListChanged();
         if (completion) completion(YES, [NSString stringWithFormat:@"已绑定外部容器「%@」", name]);
     } @finally {
         if (scoped) [folderURL stopAccessingSecurityScopedResource];
     }
+}
+
+// ---- Unused data containers (native "选择未使用的容器") ----
+
+static NSError *LCATContainerError(NSInteger code, NSString *message) {
+    return [NSError errorWithDomain:@"LCATHostBridge" code:code userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
+// LCPath.dataPath: LiveContainer's private data root (Documents/Data/Application). Never the app group root.
+static NSURL *LCATPrivateDataRootURL(void) {
+    NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
+    return [docs URLByAppendingPathComponent:@"Data/Application"];
+}
+
+static NSURL *LCATContainerInfoURL(NSURL *dataRoot, NSString *folderName) {
+    return [dataRoot URLByAppendingPathComponent:[NSString stringWithFormat:@"%@/LCContainerInfo.plist", folderName]];
+}
+
+// LCContainer.init(name: folderName) + loadName(): a folder without a readable LCContainerInfo.plist keeps the folder
+// name; a plist that has no "name" shows "ERROR".
+static NSString *LCATContainerDisplayName(NSDictionary *info, NSString *folderName) {
+    if (!info) return folderName;
+    return LCATSafeString(info[@"name"]) ?: @"ERROR";
+}
+
+// LCContainer.keychainGroupId: -1 when the container folder has no readable LCContainerInfo.plist or no such key.
+static NSInteger LCATBoundKeychainGroupId(NSDictionary *info) {
+    NSNumber *gid = info[@"keychainGroupId"];
+    return [gid isKindOfClass:NSNumber.class] ? gid.integerValue : -1;
+}
+
+// Swift "as? Bool ?? false" on a plist value.
+static BOOL LCATPlistBool(id value) {
+    return [value isKindOfClass:NSNumber.class] ? [(NSNumber *)value boolValue] : NO;
+}
+
+// The LCContainerInfo.plist LiveContainer reads for one bound container (LCContainer.infoDictUrl): external containers
+// keep theirs at the bookmarked location, which falls back to the private data root while a bookmark cannot be resolved.
+static NSDictionary *LCATBoundContainerInfo(NSDictionary *container, NSURL *dataRoot) {
+    NSData *bookmark = [container[@"bookmarkData"] isKindOfClass:NSData.class] ? container[@"bookmarkData"] : nil;
+    NSURL *folderURL = nil;
+    if (bookmark.length > 0) {
+        BOOL stale = NO;
+        folderURL = [NSURL URLByResolvingBookmarkData:bookmark options:0 relativeToURL:nil bookmarkDataIsStale:&stale error:nil];
+    }
+    if (!folderURL) {
+        NSString *folder = LCATSafeString(container[@"folderName"]);
+        if (folder.length > 0 && dataRoot) folderURL = [dataRoot URLByAppendingPathComponent:folder];
+    }
+    return folderURL ? LCATReadPlist([folderURL URLByAppendingPathComponent:@"LCContainerInfo.plist"]) : nil;
+}
+
+static void LCATAppendContainerList(id raw, NSMutableArray<NSDictionary *> *existing) {
+    if (![raw isKindOfClass:NSArray.class]) return;
+    for (id c in (NSArray *)raw) {
+        if (![c isKindOfClass:NSDictionary.class]) continue;
+        NSString *folder = LCATSafeString(((NSDictionary *)c)[@"folderName"]);
+        if (folder.length == 0) continue;
+        BOOL bound = NO;
+        for (NSDictionary *e in existing) {
+            if ([LCATSafeString(e[@"folderName"]) isEqualToString:folder]) {
+                bound = YES;
+                break;
+            }
+        }
+        if (!bound) [existing addObject:(NSDictionary *)c];
+    }
+}
+
+// One app's bound containers: the LCContainers stored on disk plus what LiveContainer holds in RAM (union by
+// folderName, disk order first). When there is no entry at all, a default folder is the app's only container, the same
+// legacy upgrade LCAppInfo.containers performs.
+static NSMutableArray<NSDictionary *> *LCATExistingContainers(NSDictionary *meta, NSArray<id> *liveInfos) {
+    NSMutableArray<NSDictionary *> *existing = [NSMutableArray array];
+    LCATAppendContainerList(meta[@"LCContainers"], existing);
+    for (id infoObj in liveInfos) {
+        LCATAppendContainerList(LCATSendId(infoObj, @"containerInfo"), existing);
+    }
+    if (existing.count == 0) {
+        NSString *legacy = LCATSafeString(meta[@"LCDataUUID"]);
+        if (legacy.length == 0) legacy = LCATSafeString(LCATSendId(liveInfos.firstObject, @"dataUUID"));
+        if (legacy.length > 0) [existing addObject:@{@"folderName": legacy, @"name": legacy}];
+    }
+    return existing;
+}
+
+// folderName of every container bound by any installed app, hidden ones included (native: SharedModel.apps +
+// hiddenApps). Both Applications roots are scanned whatever the launcher currently lists.
+static NSSet<NSString *> *LCATBoundContainerFolderNames(void) {
+    NSMutableSet<NSString *> *bound = [NSMutableSet set];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSDictionary *rootInfo in LCATApplicationRoots(NO)) {
+        NSArray<NSURL *> *items = [fm contentsOfDirectoryAtURL:rootInfo[@"url"]
+                                        includingPropertiesForKeys:nil
+                                                           options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                             error:nil];
+        for (NSURL *app in items) {
+            if (![app.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+            NSDictionary *meta = LCATReadPlist([app URLByAppendingPathComponent:@"LCAppInfo.plist"]);
+            for (NSDictionary *c in LCATExistingContainers(meta, @[])) {
+                NSString *folder = LCATSafeString(c[@"folderName"]);
+                if (folder.length > 0) [bound addObject:folder];
+            }
+        }
+    }
+    return bound;
+}
+
++ (NSArray<LCATUnusedContainer *> *)unusedContainers {
+    NSURL *dataRoot = LCATPrivateDataRootURL();
+    if (!dataRoot) return @[];
+    // Native loadUnusedContainers lists every subfolder of the private data root, hidden entries included, then drops
+    // the ones an app is bound to. Folders that cannot be a container name are dropped here as well.
+    NSArray<NSURL *> *items = [NSFileManager.defaultManager contentsOfDirectoryAtURL:dataRoot
+                                                              includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                                                                                 options:0
+                                                                                   error:nil];
+    NSSet<NSString *> *bound = LCATBoundContainerFolderNames();
+    NSMutableArray<LCATUnusedContainer *> *result = [NSMutableArray array];
+    for (NSURL *folderURL in items) {
+        NSString *folder = folderURL.lastPathComponent;
+        NSNumber *isDir = nil;
+        [folderURL getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+        if (folder.length == 0 || !LCATIsSafeRelativePath(folder) || !isDir.boolValue || [bound containsObject:folder]) continue;
+        NSDictionary *info = LCATReadPlist(LCATContainerInfoURL(dataRoot, folder));
+        LCATUnusedContainer *container = [LCATUnusedContainer new];
+        container.folderName = folder;
+        container.name = LCATContainerDisplayName(info, folder);
+        container.appIdentifier = LCATSafeString(info[@"appIdentifier"]);
+        [result addObject:container];
+    }
+    [result sortUsingComparator:^NSComparisonResult(LCATUnusedContainer *a, LCATUnusedContainer *b) {
+        return [a.folderName compare:b.folderName];
+    }];
+    return result;
+}
+
++ (BOOL)attachUnusedContainers:(NSArray<NSString *> *)folderNames
+                       toEntry:(LCATAppEntry *)entry
+                    addedCount:(NSUInteger *)addedCount
+                         error:(NSError **)error {
+    if (addedCount) *addedCount = 0;
+    if (!entry || !entry.bundleURL.path.length || folderNames.count == 0) {
+        if (error) *error = LCATContainerError(LCATUnusedContainerErrorInvalidRequest, @"无效的应用条目，或没有选择任何数据文件夹");
+        return NO;
+    }
+    if (entry.isShared) {
+        if (error) *error = LCATContainerError(LCATUnusedContainerErrorSharedApp, @"共享应用不能添加未使用的容器");
+        return NO;
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:entry.bundleURL.path isDirectory:&isDir] || !isDir) {
+        if (error) *error = LCATContainerError(LCATUnusedContainerErrorInvalidRequest, @"应用已不存在，请返回后重试");
+        return NO;
+    }
+
+    NSURL *dataRoot = LCATPrivateDataRootURL();
+    NSURL *metaURL = [entry.bundleURL URLByAppendingPathComponent:@"LCAppInfo.plist"];
+    NSMutableDictionary *meta = [LCATReadPlist(metaURL) mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSArray<id> *liveInfos = [self liveAppInfosMatchingEntry:entry];
+    NSMutableArray<NSDictionary *> *existing = LCATExistingContainers(meta, liveInfos);
+
+    // Validate the whole selection before anything is written.
+    NSMutableSet<NSString *> *taken = [NSMutableSet set];
+    for (NSDictionary *c in existing) {
+        NSString *boundFolder = LCATSafeString(c[@"folderName"]);
+        if (boundFolder.length > 0) [taken addObject:boundFolder];
+    }
+    NSMutableArray<NSString *> *picked = [NSMutableArray array];
+    for (id raw in folderNames) {
+        NSString *folder = LCATSafeString(raw);
+        if (folder.length == 0 || !LCATIsSafeRelativePath(folder)) {
+            if (error) *error = LCATContainerError(LCATUnusedContainerErrorInvalidRequest, @"所选的数据文件夹名称无效");
+            return NO;
+        }
+        if ([picked containsObject:folder]) continue;
+        if ([taken containsObject:folder]) {
+            if (error) *error = LCATContainerError(LCATUnusedContainerErrorAlreadyBound, @"所选的数据文件夹已绑定到此应用");
+            return NO;
+        }
+        BOOL folderIsDir = NO;
+        if (![fm fileExistsAtPath:[dataRoot.path stringByAppendingPathComponent:folder] isDirectory:&folderIsDir] || !folderIsDir) {
+            if (error) *error = LCATContainerError(LCATUnusedContainerErrorFolderGone, [NSString stringWithFormat:@"数据文件夹「%@」已不存在", folder]);
+            return NO;
+        }
+        [taken addObject:folder];
+        [picked addObject:folder];
+    }
+    if (picked.count == 0) {
+        if (error) *error = LCATContainerError(LCATUnusedContainerErrorInvalidRequest, @"无效的应用条目，或没有选择任何数据文件夹");
+        return NO;
+    }
+    // Native: containers.count + uiContainers.count > keychainAccessGroupCount is refused.
+    if (picked.count + existing.count > LCATKeychainAccessGroupCount) {
+        if (error) *error = LCATContainerError(LCATUnusedContainerErrorTooMany, @"数据容器不能超过 128 个。");
+        return NO;
+    }
+    // The picker listed these folders a moment ago: make sure no app bound one of them in the meantime.
+    NSSet<NSString *> *boundByAnyApp = LCATBoundContainerFolderNames();
+    for (NSString *folder in picked) {
+        if ([boundByAnyApp containsObject:folder]) {
+            if (error) *error = LCATContainerError(LCATUnusedContainerErrorAlreadyBound, [NSString stringWithFormat:@"数据文件夹「%@」已被其他应用绑定", folder]);
+            return NO;
+        }
+    }
+
+    // Keychain access groups this app already uses: one LCContainerInfo.plist per bound container.
+    NSMutableSet<NSNumber *> *usedGroups = [NSMutableSet set];
+    for (NSDictionary *c in existing) {
+        NSInteger gid = LCATBoundKeychainGroupId(LCATBoundContainerInfo(c, dataRoot));
+        if (gid >= 0) [usedGroups addObject:@(gid)];
+    }
+
+    // LCAppInfo.bundleIdentifier(): the live value when tracked, else the same rule read from disk.
+    NSString *appIdentifier = LCATSafeString(LCATSendId(liveInfos.firstObject, @"bundleIdentifier"));
+    if (appIdentifier.length == 0) {
+        NSDictionary *info = LCATReadPlist([entry.bundleURL URLByAppendingPathComponent:@"Info.plist"]);
+        appIdentifier = [meta[@"doUseLCBundleId"] boolValue] ? LCATSafeString(meta[@"LCOrignalBundleIdentifier"]) : nil;
+        if (appIdentifier.length == 0) appIdentifier = LCATSafeString(info[@"CFBundleIdentifier"]);
+    }
+    if (appIdentifier.length == 0) appIdentifier = @"Unknown";   // bundleIdentifier() never returns nil
+
+    // Plan every folder first, so an exhausted keychain group fails before the first write.
+    NSMutableArray<id> *oldInfos = [NSMutableArray array];
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *groups = [NSMutableArray array];
+    NSUInteger groupsNeeded = 0;
+    for (NSString *folder in picked) {
+        NSDictionary *cinfo = LCATReadPlist(LCATContainerInfoURL(dataRoot, folder));
+        NSInteger gid = LCATBoundKeychainGroupId(cinfo);
+        if (gid < 0) groupsNeeded++;
+        else [usedGroups addObject:@(gid)];
+        [oldInfos addObject:cinfo ?: (id)NSNull.null];
+        [names addObject:LCATContainerDisplayName(cinfo, folder)];
+        [groups addObject:@(gid)];
+    }
+    NSMutableArray<NSNumber *> *freeGroups = [NSMutableArray array];
+    for (NSUInteger g = 0; g < LCATKeychainAccessGroupCount; g++) {
+        if (![usedGroups containsObject:@(g)]) [freeGroups addObject:@(g)];
+    }
+    if (freeGroups.count < groupsNeeded) {
+        if (error) *error = LCATContainerError(LCATUnusedContainerErrorNoKeychainGroup, @"无法分配空闲的钥匙串访问组。");
+        return NO;
+    }
+    for (NSUInteger i = 0; i < groups.count; i++) {
+        if (groups[i].integerValue >= 0) continue;
+        NSUInteger slot = arc4random_uniform((uint32_t)freeGroups.count);   // native: Set<Int>.randomElement()
+        groups[i] = freeGroups[slot];
+        [freeGroups removeObjectAtIndex:slot];
+    }
+
+    for (NSUInteger i = 0; i < picked.count; i++) {
+        if (groups[i].integerValue >= 0) continue;   // the folder already carries a group: its plist stays untouched
+        // Native side effect (makeLCContainerInfoPlist for "old containers"): the folder's LCContainerInfo.plist is
+        // rewritten from these keys only; appIdentifier becomes this app and the keychain group is the free one above.
+        NSDictionary *oldInfo = [oldInfos[i] isKindOfClass:NSDictionary.class] ? (NSDictionary *)oldInfos[i] : nil;
+        NSMutableDictionary *newInfo = [NSMutableDictionary dictionaryWithDictionary:@{
+            @"appIdentifier": appIdentifier,
+            @"name": names[i],
+            @"keychainGroupId": groups[i],
+            @"isolateAppGroup": @(LCATPlistBool(oldInfo[@"isolateAppGroup"])),
+            @"spoofIdentifierForVendor": @(LCATPlistBool(oldInfo[@"spoofIdentifierForVendor"]))
+        }];
+        NSString *spoofedIdentifier = LCATSafeString(oldInfo[@"spoofedIdentifierForVendor"]);
+        if (spoofedIdentifier.length > 0) newInfo[@"spoofedIdentifierForVendor"] = spoofedIdentifier;
+        NSError *writeError = nil;
+        NSData *plistData = [NSPropertyListSerialization dataWithPropertyList:newInfo format:NSPropertyListBinaryFormat_v1_0 options:0 error:&writeError];
+        if (!plistData || ![plistData writeToURL:LCATContainerInfoURL(dataRoot, picked[i]) options:NSDataWritingAtomic error:&writeError]) {
+            if (error) *error = LCATContainerError(LCATUnusedContainerErrorWriteInfoPlist, [NSString stringWithFormat:@"无法写入「%@」的 LCContainerInfo.plist", picked[i]]);
+            return NO;
+        }
+    }
+
+    // LCContainer.toDict(): plain containers are stored as folderName + name only.
+    NSMutableArray<NSDictionary *> *containers = [existing mutableCopy];
+    for (NSUInteger i = 0; i < picked.count; i++) {
+        [containers addObject:@{@"folderName": picked[i], @"name": names[i]}];
+    }
+    // Native side effect: "if model.uiDefaultDataFolder == nil" makes the first choice the default container, and the
+    // one launched without an explicit choice. An empty string counts as no default (refreshContainersBeforeLaunch).
+    NSString *firstFolder = picked.firstObject;
+    BOOL setDefault = (LCATSafeString(meta[@"LCDataUUID"]).length == 0 &&
+                      LCATSafeString(LCATSendId(liveInfos.firstObject, @"dataUUID")).length == 0);
+
+    BOOL syncedLive = NO;
+    SEL setContainersSel = NSSelectorFromString(@"setContainerInfo:");
+    SEL setDefaultSel = NSSelectorFromString(@"setDataUUID:");
+    for (id infoObj in liveInfos) {
+        if (![infoObj respondsToSelector:setContainersSel]) continue;
+        @try {
+            ((void (*)(id, SEL, id))objc_msgSend)(infoObj, setContainersSel, containers);
+            if (setDefault && [infoObj respondsToSelector:setDefaultSel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(infoObj, setDefaultSel, firstFolder);
+            }
+            syncedLive = YES;
+        } @catch (__unused NSException *ex) {}
+    }
+
+    // Re-read the plist after the live setters (each one saves it) so nothing LiveContainer just wrote is overwritten.
+    NSMutableDictionary *diskMeta = [LCATReadPlist(metaURL) mutableCopy] ?: [meta mutableCopy] ?: [NSMutableDictionary dictionary];
+    BOOL diskHasContainers = [diskMeta[@"LCContainers"] isEqual:containers];
+    BOOL diskHasDefault = !setDefault || [LCATSafeString(diskMeta[@"LCDataUUID"]) isEqualToString:firstFolder];
+    if (!syncedLive || !diskHasContainers || !diskHasDefault) {
+        diskMeta[@"LCContainers"] = containers;
+        if (setDefault) diskMeta[@"LCDataUUID"] = firstFolder;
+        NSError *writeError = nil;
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:diskMeta format:NSPropertyListBinaryFormat_v1_0 options:0 error:&writeError];
+        if (!data || ![data writeToURL:metaURL options:NSDataWritingAtomic error:&writeError]) {
+            if (error) *error = LCATContainerError(LCATUnusedContainerErrorWriteMeta, @"写入 LCAppInfo.plist 失败");
+            return NO;
+        }
+    }
+    entry.containers = containers;
+    if (setDefault) entry.dataUUID = firstFolder;
+    if (addedCount) *addedCount = picked.count;
+    LCATLog(@"Attached %lu unused data container(s) to %@ (liveSync=%d, default=%d)", (unsigned long)picked.count, entry.folderName, syncedLive, setDefault);
+    return YES;
 }
 
 + (BOOL)uninstallEntry:(LCATAppEntry *)entry deleteContainers:(BOOL)deleteContainers error:(NSError **)error {
@@ -835,9 +1195,11 @@ static NSArray<NSDictionary *> *LCATApplicationRoots(BOOL secondaryLC) {
             }
         }
     }
-    // Native uninstall also drops the app from SharedModel.apps / hiddenApps; we cannot reach that Swift array, so the
-    // stock list keeps a dead entry (bundle is gone) until LiveContainer is relaunched.
+    // Native uninstall also drops the app from SharedModel.apps / hiddenApps; we cannot reach that Swift array ourselves.
+    // Ultimate drops the dead entry when the notification below arrives; the official host keeps it until LiveContainer is
+    // relaunched.
     [self noteNativeListStaleForUninstall];
+    LCATNotifyNativeAppListChanged();
     return YES;
 }
 
@@ -882,10 +1244,12 @@ static NSArray<NSDictionary *> *LCATApplicationRoots(BOOL secondaryLC) {
     LCATNativeStaleVisibilityChanges = 0;
 }
 
-+ (void)syncCustomSortOrderToLiveContainerIfEnabled:(NSArray<LCATAppEntry *> *)orderedEntries {
++ (void)syncCustomSortOrderToLiveContainer:(NSArray<LCATAppEntry *> *)orderedEntries {
     NSUserDefaults *group = [self appGroupDefaults];
     if (!group) return;
-    if (![[group stringForKey:@"LCAppSortType"] isEqualToString:@"custom"]) return;
+    // Written whatever LiveContainer's own sort type is: the custom order is one shared list, so switching LC to
+    // "custom" later shows the order that was dragged last, on either side. Ultimate re-reads the key when the
+    // notification at the end arrives; other hosts only get the defaults write (as before).
     NSMutableArray<NSString *> *nativeOrder = [NSMutableArray arrayWithCapacity:orderedEntries.count];
     for (LCATAppEntry *e in orderedEntries) {
         if (e.bundleId.length > 0 && e.folderName.length > 0) {
@@ -893,6 +1257,30 @@ static NSArray<NSDictionary *> *LCATApplicationRoots(BOOL secondaryLC) {
         }
     }
     [group setObject:nativeOrder forKey:@"LCCustomSortOrder"];
+    LCATNotifyNativeAppListChanged();
+}
+
++ (NSArray<NSString *> *)nativeCustomOrderFolderNamesIfEnabled {
+    NSUserDefaults *group = [self appGroupDefaults];
+    if (!group) return @[];
+    if (![[group stringForKey:@"LCAppSortType"] isEqualToString:@"custom"]) return @[];
+    NSArray *order = [group arrayForKey:@"LCCustomSortOrder"];
+    if (![order isKindOfClass:NSArray.class] || order.count == 0) return @[];
+    NSMutableArray<NSString *> *folders = [NSMutableArray arrayWithCapacity:order.count];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (id item in order) {
+        if (![item isKindOfClass:NSString.class]) continue;
+        NSString *entry = (NSString *)item;
+        // Entries are "<bundleId>:<relative bundle path>" (LCAppSortManager.getUniqueIdentifier). A bundle id has no
+        // colon; split on the last one anyway.
+        NSRange colon = [entry rangeOfString:@":" options:NSBackwardsSearch];
+        NSString *folder = (colon.location == NSNotFound) ? entry : [entry substringFromIndex:colon.location + 1];
+        if (folder.length > 0 && ![seen containsObject:folder]) {
+            [seen addObject:folder];
+            [folders addObject:folder];
+        }
+    }
+    return folders;
 }
 
 + (nullable NSString *)resolvedContainerFolderForEntry:(LCATAppEntry *)entry explicitUUID:(nullable NSString *)containerUUID {

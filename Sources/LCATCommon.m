@@ -7,6 +7,8 @@ NSString *const LCATGitHubRepo = @"123huaiyy/LCAnimeTheme";
 NSString *const LCATSettingsDidChangeNotification = @"LCATSettingsDidChangeNotification";
 NSString *const LCATGameConfigsDidChangeNotification = @"LCATGameConfigsDidChangeNotification";
 NSString *const LCATPrepareForGameLaunchNotification = @"LCATPrepareForGameLaunchNotification";
+NSString *const LCATAppListDidChangeNotification = @"LCATAppListDidChange";
+NSString *const LCATHostAppListDidChangeNotification = @"LCAppListDidChange";
 
 NSString *LCATSupportDirectory(void) {
     NSURL *base = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;

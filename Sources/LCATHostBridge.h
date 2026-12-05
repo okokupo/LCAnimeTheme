@@ -31,6 +31,15 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) NSUInteger damagedCount;
 @end
 
+// One unused data container of native "选择未使用的容器": a folder under Documents/Data/Application that no installed
+// app (hidden ones included) is bound to. name / appIdentifier are read from the folder's own LCContainerInfo.plist
+// the way LCContainer.loadName / .appIdentifier do.
+@interface LCATUnusedContainer : NSObject
+@property (nonatomic, copy) NSString *folderName;
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, copy, nullable) NSString *appIdentifier;   // nil: no readable plist, or no identifier in it
+@end
+
 @interface LCATHostBridge : NSObject
 
 // Strict host-only gate: returns NO inside any guest app, LiveProcess, or SideStore process.
@@ -59,6 +68,8 @@ NS_ASSUME_NONNULL_BEGIN
 // LiveContainer builds its own in-memory app list once at launch (SwiftUI SharedModel.apps / hiddenApps) and has no
 // reload entry point at runtime, so uninstalls / visibility changes made here are not reflected by the stock list
 // until the process restarts. The launcher reads these to warn before switching to the stock list.
+// Ultimate is the exception: every write path here ends with LCATNotifyNativeAppListChanged() (LCATCommon.h) and that
+// host reconciles its list right then, so nothing goes stale there.
 + (void)noteNativeListStaleForUninstall;
 + (void)noteNativeListStaleForVisibilityChange;
 + (void)getNativeListStaleUninstallCount:(nullable NSInteger *)uninstalls visibilityChangeCount:(nullable NSInteger *)visibilityChanges;
@@ -91,11 +102,30 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)setEntry:(LCATAppEntry *)entry jitLaunchScriptJs:(nullable NSString *)scriptJs error:(NSError * _Nullable * _Nullable)error;
 + (NSArray<NSString *> *)availableTweakFolders;
 + (BOOL)uninstallEntry:(LCATAppEntry *)entry deleteContainers:(BOOL)deleteContainers error:(NSError * _Nullable * _Nullable)error;
-+ (void)syncCustomSortOrderToLiveContainerIfEnabled:(NSArray<LCATAppEntry *> *)orderedEntries;
+// Writes the custom order to LiveContainer's own key (whatever its sort type is), so the order is one shared list.
++ (void)syncCustomSortOrderToLiveContainer:(NSArray<LCATAppEntry *> *)orderedEntries;
+// LiveContainer's own custom order ("LCCustomSortOrder", "<bundleId>:<folder>") as bare folder names, in that order;
+// empty unless LiveContainer's list is in custom mode. The launcher shows this order whenever it is in custom mode too,
+// so dragging in either list gives the same sequence on both sides.
++ (NSArray<NSString *> *)nativeCustomOrderFolderNamesIfEnabled;
 
 // Data folder & bundle folder resolution & opening in Files app (uses LiveContainer's shareddocuments:// scheme)
 + (nullable NSURL *)dataFolderURLForEntry:(LCATAppEntry *)entry containerUUID:(nullable NSString *)containerUUID;
 + (void)bindExternalFolderURL:(NSURL *)folderURL toEntry:(LCATAppEntry *)entry completion:(void (^)(BOOL ok, NSString * _Nullable message))completion;
+// Native "选择未使用的容器" (LCSelectContainerView.loadUnusedContainers): every folder under Documents/Data/Application
+// that no installed app, hidden ones included, is bound to. External (bookmark) folders and the app group root are
+// never listed. Sorted by folder name.
++ (NSArray<LCATUnusedContainer *> *)unusedContainers;
+// Native LCAppSettingsView.addContainers: appends the chosen unused folders to entry's containers; nothing is moved,
+// renamed or deleted. Two native side effects are kept on purpose: a folder whose LCContainerInfo.plist carries no
+// keychainGroupId gets that plist rewritten (appIdentifier becomes this app, a free keychain group is assigned), and
+// the first choice becomes the default container when the app has none. The result is mirrored into LiveContainer's
+// live LCAppInfo. addedCount may be NULL. Invalid requests, folders that are gone or already bound, the 128-container
+// limit and a missing free keychain group all fail before anything is written.
++ (BOOL)attachUnusedContainers:(NSArray<NSString *> *)folderNames
+                       toEntry:(LCATAppEntry *)entry
+                    addedCount:(nullable NSUInteger *)addedCount
+                        error:(NSError * _Nullable * _Nullable)error;
 + (void)openDataFolderForEntry:(LCATAppEntry *)entry
                  containerUUID:(nullable NSString *)containerUUID
                     completion:(nullable void (^)(BOOL opened, NSString * _Nullable message, NSString * _Nullable folderPath))completion;

@@ -102,21 +102,94 @@ static UIViewController *LCATFindMyAppsHostController(UIViewController *vc) {
     return nil;
 }
 
-static BOOL LCATLiveAppsChangedSinceLastProbe(void) {
-    static CFTimeInterval lastProbeAt = 0;
-    static NSString *lastFingerprint = nil;
+// The 1 Hz disk probe is only the fallback now (Files, hosts that post nothing, a notification that got lost): Ultimate
+// announces every change through LCATHostAppListDidChangeNotification and the launcher rescans on the next tick.
+static CFTimeInterval LCATLastProbeAt = 0;
+static NSString *LCATLastProbeFingerprint = nil;
 
-    // At most one stat-only probe per second; the first call only captures the baseline.
+static BOOL LCATLiveAppsChangedSinceLastProbe(void) {
+    // At most one probe per second; the first call only captures the baseline.
     CFTimeInterval now = CFAbsoluteTimeGetCurrent();
-    if (lastFingerprint && now - lastProbeAt < 1.0) return NO;
-    lastProbeAt = now;
+    if (LCATLastProbeFingerprint && now - LCATLastProbeAt < 1.0) return NO;
+    LCATLastProbeAt = now;
     NSString *fingerprint = [LCATHostBridge applicationsFingerprint];
-    if (!lastFingerprint) {
-        lastFingerprint = fingerprint;
+    BOOL changed = (LCATLastProbeFingerprint != nil) && ![fingerprint isEqualToString:LCATLastProbeFingerprint];
+    LCATLastProbeFingerprint = fingerprint;
+    return changed;
+}
+
+// ---- App-list change bookkeeping (main thread only; no timers, no file watchers) --------------------------
+// Ultimate posts LCATHostAppListDidChangeNotification from LCAppInfo.save and whenever its app list changes. This module
+// posts LCATAppListDidChangeNotification from its own write paths. One change, one rescan per side:
+//  - a host change stays pending until a rescan began after it was posted (LCATNoteLauncherWillRefreshApps);
+//  - a rescan re-arms the 1 Hz probe with what it read, so our own write from just before does not trigger a second,
+//    identical rescan about a second later.
+static BOOL LCATHostListChangePending = NO;
+static CFTimeInterval LCATLastHostListChangeAt = 0;
+static CFTimeInterval LCATLastLauncherRescanBeganAt = 0;
+static CFTimeInterval LCATLastThemeListPostAt = -1000;
+static NSString *LCATRescanStartFingerprint = nil;
+
+static void LCATRecordHostListChange(CFTimeInterval at) {
+    LCATHostListChangePending = YES;
+    if (at > LCATLastHostListChangeAt) LCATLastHostListChangeAt = at;
+}
+
+static void LCATNoteHostAppListChanged(void) {
+    // Registered with queue:nil, so this runs on whatever thread LC saved from (signing runs off the main thread).
+    CFTimeInterval at = CFAbsoluteTimeGetCurrent();
+    if (NSThread.isMainThread) {
+        LCATRecordHostListChange(at);
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{ LCATRecordHostListChange(at); });
+}
+
+void LCATNotifyNativeAppListChanged(void) {
+    // Stamp first: LC handles the notification synchronously and may save an LCAppInfo on its side, which posts the host
+    // notification back. That one must count as part of our own write, not as a host change needing a second rescan.
+    CFTimeInterval postedAt = CFAbsoluteTimeGetCurrent();
+    BOOL onMain = NSThread.isMainThread;
+    if (onMain) LCATLastThemeListPostAt = postedAt;
+    [[NSNotificationCenter defaultCenter] postNotificationName:LCATAppListDidChangeNotification object:nil];
+    if (!onMain) {
+        dispatch_async(dispatch_get_main_queue(), ^{ LCATLastThemeListPostAt = postedAt; });
+    }
+}
+
+void LCATNoteLauncherWillRefreshApps(void) {
+    LCATLastLauncherRescanBeganAt = CFAbsoluteTimeGetCurrent();
+    LCATRescanStartFingerprint = [LCATHostBridge applicationsFingerprint];
+}
+
+void LCATNoteLauncherDidRefreshApps(void) {
+    CFTimeInterval end = CFAbsoluteTimeGetCurrent();
+    // The rescan that just finished read everything posted before it began. A host change that landed while it was
+    // running (after LCATLastLauncherRescanBeganAt) stays pending for the next pass.
+    if (LCATLastHostListChangeAt <= LCATLastLauncherRescanBeganAt) LCATHostListChangePending = NO;
+    // Re-arm the probe with what this pass read. Should the folders have changed while the pass was running (fingerprint
+    // moved between its start and its end), keep the start value: the probe then fires once more.
+    LCATLastProbeAt = end;
+    NSString *fingerprint = [LCATHostBridge applicationsFingerprint];
+    LCATLastProbeFingerprint = [fingerprint isEqualToString:LCATRescanStartFingerprint] ? fingerprint : LCATRescanStartFingerprint;
+}
+
+// Consumes the pending host change. Called once per tick, only when a launcher is on screen.
+static BOOL LCATTakeHostListChangeIfNeeded(void) {
+    if (!LCATHostListChangePending) return NO;
+    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (LCATLastHostListChangeAt < LCATLastLauncherRescanBeganAt) {
+        LCATHostListChangePending = NO;   // posted before our last rescan began: that rescan already read it
         return NO;
     }
-    if ([fingerprint isEqualToString:lastFingerprint]) return NO;
-    lastFingerprint = fingerprint;
+    // Our own write from a moment ago: its caller rescans itself right after (see LCATNotifyNativeAppListChanged).
+    if (now - LCATLastThemeListPostAt < 0.2) return NO;
+    // While LC signs a bundle, the bundle folder and LCAppInfo.plist are rewritten from a background thread: let the
+    // install finish first, so the rescan reads the final state. After 30 s go ahead anyway (safety bound).
+    if ([NSUserDefaults.standardUserDefaults objectForKey:@"SigningInProgress"] != nil && now - LCATLastHostListChangeAt < 30.0) {
+        return NO;
+    }
+    LCATHostListChangePending = NO;
     return YES;
 }
 
@@ -211,8 +284,10 @@ static void LCATDiscoveryTick(void) {
     }
 
     // LiveContainer installs an IPA through a presented document picker + an async install (no navigation push), so
-    // neither wasAway nor didBecomeActive fires: refresh when a presented cover goes away or when the app folders change.
+    // neither wasAway nor didBecomeActive fires: refresh when a presented cover goes away, when Ultimate tells us it
+    // changed something, or (fallback) when the 1 Hz probe sees the app folders change.
     BOOL liveAppsChanged = (visibleLaunchers.count > 0) && LCATLiveAppsChangedSinceLastProbe();
+    BOOL hostListChanged = (visibleLaunchers.count > 0) && LCATTakeHostListChangeIfNeeded();
 
     for (LCATLauncherViewController *vc in LCATActiveLaunchers) {
         if ([visibleLaunchers containsObject:vc]) {
@@ -227,7 +302,7 @@ static void LCATDiscoveryTick(void) {
                 vc.wasAway = NO;
                 [vc refreshApps];
                 if (!LCATMultitaskSuspended) [vc resumeForForeground];
-            } else if (coverDismissed || liveAppsChanged) {
+            } else if (coverDismissed || liveAppsChanged || hostListChanged) {
                 [vc refreshApps];
             }
             [vc syncWithHostNavigationGeometry];
@@ -373,6 +448,11 @@ static void LCAnimeThemeInitialize(void) {
             [nc addObserverForName:@"LCUltimateBuiltInThemeModeDidChange" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
                 [[LCATPageBeautifier shared] reloadAllActiveBackdrops];
                 LCATDiscoveryTick();
+            }];
+            // Ultimate: "I saved an LCAppInfo / changed my app list". queue:nil on purpose: only a timestamp is taken here
+            // (thread hop inside), and the tick above turns it into one rescan on the launcher.
+            [nc addObserverForName:LCATHostAppListDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+                LCATNoteHostAppListChanged();
             }];
         });
     }

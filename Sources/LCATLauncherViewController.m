@@ -9,6 +9,7 @@
 #import "LCATGameDetailEditor.h"
 #import "LCATGameDetailSheet.h"
 #import "LCATJITManagerViewController.h"
+#import "LCATUnusedContainerPickerViewController.h"
 #import "LCATGameControllerNavigator.h"
 #import "LCATSettingsViewController.h"
 #import "LCATSpringBoardUI.h"
@@ -855,12 +856,15 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
 - (void)refreshApps {
     LCATSettingsStore *s = [LCATSettingsStore shared];
     LCATScanStats *stats = nil;
+    // Tells LCATEntry.m that this pass reads the folders now: it settles the pending host change and re-arms the 1 Hz probe.
+    LCATNoteLauncherWillRefreshApps();
     self.entries = [LCATHostBridge scanInstalledAppsIncludingHidden:self.hiddenUnlocked
                                                          savedOrder:s.appSortOrder
                                                            statsOut:&stats];
     self.lastStats = stats;
     [self filterApps];
     [self.collectionView.refreshControl endRefreshing];
+    LCATNoteLauncherDidRefreshApps();
 }
 
 - (void)filterApps {
@@ -887,9 +891,15 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
         [list addObject:e];
     }
 
-    // Build custom order rank map
+    // Build custom order rank map. While LiveContainer's own list is in custom mode too, its saved order is the shared
+    // one (dragging here writes it, dragging there updates it and notifies us), so both lists show the same sequence.
+    NSArray<NSString *> *orderKeys = s.appSortOrder;
+    if (s.sortMode == LCATSortModeCustom) {
+        NSArray<NSString *> *nativeOrder = [LCATHostBridge nativeCustomOrderFolderNamesIfEnabled];
+        if (nativeOrder.count > 0) orderKeys = nativeOrder;
+    }
     NSMutableDictionary<NSString *, NSNumber *> *orderRank = [NSMutableDictionary dictionary];
-    for (NSString *k in s.appSortOrder) {
+    for (NSString *k in orderKeys) {
         if ([k isKindOfClass:NSString.class]) orderRank[k] = @(orderRank.count);
     }
 
@@ -2083,6 +2093,15 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
         doc.delegate = weakSelf;
         [weakSelf presentViewController:doc animated:YES completion:nil];
     }]];
+    // Native LCAppSettingsView offers "选择未使用的容器" only to non-shared apps below the 128-container limit.
+    if (!entry.isShared && entry.containers.count < 128) {
+        [cActs addObject:[UIAction actionWithTitle:@"选择未使用的容器"
+                                              image:[UIImage systemImageNamed:@"shippingbox.circle"]
+                                         identifier:nil
+                                            handler:^(UIAction *a) {
+            [weakSelf openUnusedContainerPickerForEntry:entry];
+        }]];
+    }
     NSString *contTitle = entry.containers.count > 1 ? @"切换数据容器启动" : @"数据容器";
     [fileItems addObject:[UIMenu menuWithTitle:contTitle
                                          image:[UIImage systemImageNamed:@"shippingbox"]
@@ -2231,7 +2250,7 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
     s.sortMode = LCATSortModeCustom;
     s.appSortOrder = keys;
     [s saveAndNotify];
-    [LCATHostBridge syncCustomSortOrderToLiveContainerIfEnabled:self.filtered];
+    [LCATHostBridge syncCustomSortOrderToLiveContainer:self.filtered];
 }
 
 - (void)assignCategoryForEntry:(LCATAppEntry *)entry {
@@ -2452,6 +2471,38 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
         [al addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
         [weakSelf presentViewController:al animated:YES completion:nil];
     }];
+}
+
+- (void)openUnusedContainerPickerForEntry:(LCATAppEntry *)entry {
+    if (self.presentedViewController) return;
+    LCATUnusedContainerPickerViewController *picker = [[LCATUnusedContainerPickerViewController alloc] initWithContainers:[LCATHostBridge unusedContainers]];
+    __weak typeof(self) weakSelf = self;
+    picker.onConfirm = ^(NSArray<NSString *> *folderNames) {
+        [weakSelf attachUnusedContainers:folderNames toEntry:entry];
+    };
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:picker];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    if (nav.sheetPresentationController) {
+        nav.sheetPresentationController.detents = @[
+            [UISheetPresentationControllerDetent mediumDetent],
+            [UISheetPresentationControllerDetent largeDetent]
+        ];
+        nav.sheetPresentationController.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierLarge;
+        nav.sheetPresentationController.prefersGrabberVisible = YES;
+    }
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)attachUnusedContainers:(NSArray<NSString *> *)folderNames toEntry:(LCATAppEntry *)entry {
+    NSUInteger addedCount = 0;
+    NSError *err = nil;
+    if ([LCATHostBridge attachUnusedContainers:folderNames toEntry:entry addedCount:&addedCount error:&err]) {
+        [self refreshApps];
+        [LCATToastBannerView showInView:self.view symbolName:@"shippingbox.circle.fill"
+                                       message:[NSString stringWithFormat:@"已为「%@」添加 %lu 个数据容器", entry.originalName, (unsigned long)addedCount]];
+    } else {
+        [self showAlertTitle:@"无法添加数据容器" message:err.localizedDescription ?: @"未知错误"];
+    }
 }
 
 - (void)openGameDetailEditorForEntry:(LCATAppEntry *)entry {
