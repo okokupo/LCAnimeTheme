@@ -81,6 +81,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 // Data folder & bundle folder resolution & opening in Files app (uses LiveContainer's shareddocuments:// scheme)
 + (nullable NSURL *)dataFolderURLForEntry:(LCATAppEntry *)entry containerUUID:(nullable NSString *)containerUUID;
++ (void)bindExternalFolderURL:(NSURL *)folderURL toEntry:(LCATAppEntry *)entry completion:(void (^)(BOOL ok, NSString * _Nullable message))completion;
 + (void)openDataFolderForEntry:(LCATAppEntry *)entry
                  containerUUID:(nullable NSString *)containerUUID
                     completion:(nullable void (^)(BOOL opened, NSString * _Nullable message, NSString * _Nullable folderPath))completion;

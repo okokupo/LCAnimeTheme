@@ -131,6 +131,7 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
 
 @property (nonatomic, strong, nullable) LCATAppEntry *pendingQuickIconEntry;
 @property (nonatomic, strong, nullable) LCATAppEntry *pendingJITScriptEntry;
+@property (nonatomic, strong, nullable) LCATAppEntry *pendingExternalContainerEntry;
 @property (nonatomic, strong, nullable) id nativeSearchObserver;
 @property (nonatomic, strong, nullable) id nativeSearchEndObserver;
 @end
@@ -2000,7 +2001,7 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
                                           children:@[defScript, univScript, legacyScript, importScript]]];
     }
 
-    if (entry.containers.count > 1) {
+    if (entry.containers.count > 0) {
         NSMutableArray<UIAction *> *cActs = [NSMutableArray array];
         for (NSDictionary *c in entry.containers) {
             if (![c isKindOfClass:NSDictionary.class]) continue;
@@ -2013,8 +2014,19 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
             ca.state = [folder isEqualToString:entry.dataUUID] ? UIMenuElementStateOn : UIMenuElementStateOff;
             [cActs addObject:ca];
         }
+        [cActs addObject:[UIAction actionWithTitle:@"绑定外部数据文件夹…"
+                                             image:[UIImage systemImageNamed:@"folder.badge.plus"]
+                                        identifier:nil
+                                           handler:^(UIAction *a) {
+            weakSelf.pendingExternalContainerEntry = entry;
+            UIDocumentPickerViewController *doc = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
+            doc.allowsMultipleSelection = NO;
+            doc.delegate = weakSelf;
+            [weakSelf presentViewController:doc animated:YES completion:nil];
+        }]];
         if (cActs.count > 0) {
-            [fileItems addObject:[UIMenu menuWithTitle:@"切换数据容器启动"
+            NSString *contTitle = entry.containers.count > 1 ? @"切换数据容器启动" : @"数据容器";
+            [fileItems addObject:[UIMenu menuWithTitle:contTitle
                                                  image:[UIImage systemImageNamed:@"shippingbox"]
                                             identifier:nil
                                                options:0
@@ -2308,6 +2320,22 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSURL *url = urls.firstObject;
+    if (self.pendingExternalContainerEntry) {
+        LCATAppEntry *containerEntry = self.pendingExternalContainerEntry;
+        self.pendingExternalContainerEntry = nil;
+        if (!url) return;
+        [LCATHostBridge bindExternalFolderURL:url toEntry:containerEntry completion:^(BOOL ok, NSString *message) {
+            if (ok) {
+                [self refreshApps];
+                [LCATToastBannerView showInView:self.view symbolName:@"shippingbox" message:message ?: @"已绑定外部容器"];
+            } else {
+                UIAlertController *al = [UIAlertController alertControllerWithTitle:@"绑定外部容器失败" message:message ?: @"未知错误" preferredStyle:UIAlertControllerStyleAlert];
+                [al addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
+                [self presentViewController:al animated:YES completion:nil];
+            }
+        }];
+        return;
+    }
     if (self.pendingJITScriptEntry) {
         LCATAppEntry *scriptEntry = self.pendingJITScriptEntry;
         self.pendingJITScriptEntry = nil;
@@ -2328,6 +2356,7 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
     self.pendingQuickIconEntry = nil;
     self.pendingJITScriptEntry = nil;
+    self.pendingExternalContainerEntry = nil;
 }
 
 - (void)openDataFolderForEntry:(LCATAppEntry *)entry {

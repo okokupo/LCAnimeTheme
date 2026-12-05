@@ -681,6 +681,105 @@ static NSString *LCATSafeString(id val) {
     return [folders.array sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
 }
 
++ (void)bindExternalFolderURL:(NSURL *)folderURL toEntry:(LCATAppEntry *)entry completion:(void (^)(BOOL ok, NSString * _Nullable message))completion {
+    // Mirrors LCAppSettingsView.importDataStorage (native "Select External Data Folder"): same bookmark flag,
+    // same LCContainerInfo.plist schema, same LCContainers meta write, same default-container rule. The tweak
+    // runs inside LC's process, so the security-scoped bookmark is created with LC's own sandbox grants.
+    if (!entry || !folderURL || entry.folderName.length == 0) {
+        if (completion) completion(NO, @"无效的应用条目或文件夹");
+        return;
+    }
+    BOOL scoped = [folderURL startAccessingSecurityScopedResource];
+    @try {
+        NSError *err = nil;
+        NSArray *listing = [NSFileManager.defaultManager contentsOfDirectoryAtURL:folderURL includingPropertiesForKeys:nil options:0 error:&err];
+        if (!listing && err.code != NSCocoaErrorErrorCode) { if (completion) completion(NO, @"无法读取所选文件夹"); return; }
+
+        NSString *folderName = folderURL.lastPathComponent;
+        if (!LCATIsSafeRelativePath(folderName) || [folderName hasSuffix:@".app"]) {
+            if (completion) completion(NO, @"文件夹名不适合作为容器（换一个纯名字的文件夹）");
+            return;
+        }
+        for (NSDictionary *c in entry.containers) {
+            if ([LCATSafeString(c[@"folderName"]) isEqualToString:folderName]) {
+                if (completion) completion(NO, @"该文件夹已绑定过此应用");
+                return;
+            }
+        }
+
+        NSData *bookmark = [folderURL bookmarkDataWithOptions:(1 << 11) includingResourceValuesForKeys:nil relativeToURL:nil error:&err];
+        if (!bookmark) {
+            if (completion) completion(NO, @"无法生成持久书签（该位置可能不被允许）");
+            return;
+        }
+
+        NSString *name = folderName;
+        NSURL *plistURL = [folderURL URLByAppendingPathComponent:@"LCContainerInfo.plist"];
+        NSDictionary *existing = [NSDictionary dictionaryWithContentsOfURL:plistURL];
+        if (existing.count == 0) {
+            // Fresh folder: assign a keychain group unused by this app's other containers (LC reads the same plists)
+            NSMutableSet<NSNumber *> *used = [NSMutableSet set];
+            NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
+            NSURL *dataRoot = [docs URLByAppendingPathComponent:@"Data/Application"];
+            for (NSDictionary *c in entry.containers) {
+                NSString *f = LCATSafeString(c[@"folderName"]);
+                if (!f.length || !LCATIsSafeRelativePath(f)) continue;
+                NSDictionary *ci = [NSDictionary dictionaryWithContentsOfURL:[dataRoot URLByAppendingPathComponent:[NSString stringWithFormat:@"%@/LCContainerInfo.plist", f]]];
+                NSNumber *gid = [ci objectForKey:@"keychainGroupId"];
+                if ([gid isKindOfClass:NSNumber.class]) [used addObject:gid];
+            }
+            NSInteger gid = (NSInteger)arc4random_uniform(128);   // SharedModel.keychainAccessGroupCount == 128
+            for (int guard = 0; guard < 128 && [used containsObject:@(gid)]; guard++) gid = (NSInteger)arc4random_uniform(128);
+            NSDictionary *info = @{@"appIdentifier": entry.bundleId ?: @"",
+                                   @"name": name,
+                                   @"keychainGroupId": @(gid),
+                                   @"isolateAppGroup": @NO,
+                                   @"spoofIdentifierForVendor": @NO};
+            NSData *pdata = [NSPropertyListSerialization dataWithPropertyList:info format:NSPropertyListBinaryFormat_v1_0 options:0 error:&err];
+            if (!pdata || ![pdata writeToURL:plistURL options:NSDataWritingAtomic error:&err]) {
+                if (completion) completion(NO, @"无法向所选文件夹写入 LCContainerInfo.plist");
+                return;
+            }
+        } else {
+            NSString *n = existing[@"name"];
+            if ([n isKindOfClass:NSString.class] && n.length) name = n;
+        }
+
+        NSMutableArray<NSDictionary *> *containers = [entry.containers mutableCopy] ?: [NSMutableArray array];
+        [containers addObject:@{@"folderName": folderName, @"name": name, @"bookmarkData": bookmark}];
+
+        BOOL syncedLive = NO;
+        SEL sel = NSSelectorFromString(@"setContainerInfo:");
+        for (id infoObj in [self liveAppInfosMatchingEntry:entry]) {
+            if ([infoObj respondsToSelector:sel]) {
+                @try {
+                    ((void (*)(id, SEL, id))objc_msgSend)(infoObj, sel, containers);
+                    syncedLive = YES;
+                } @catch (__unused NSException *ex) {}
+            }
+        }
+
+        NSURL *metaURL = [entry.bundleURL URLByAppendingPathComponent:@"LCAppInfo.plist"];
+        NSMutableDictionary *meta = [[NSDictionary dictionaryWithContentsOfURL:metaURL] mutableCopy] ?: [NSMutableDictionary dictionary];
+        meta[@"LCContainers"] = containers;
+        BOOL setDefault = (entry.dataUUID.length == 0);
+        if (setDefault) {
+            meta[@"LCDataUUID"] = folderName;   // LC: only becomes default when the app has no data folder yet
+            entry.dataUUID = folderName;
+        }
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:meta format:NSPropertyListBinaryFormat_v1_0 options:0 error:&err];
+        if (!data || ![data writeToURL:metaURL options:NSDataWritingAtomic error:&err]) {
+            if (completion) completion(NO, @"写入 LCAppInfo.plist 失败");
+            return;
+        }
+        entry.containers = containers;
+        LCATLog(@"Bound external container %@ for %@ (liveSync=%d, default=%d)", folderName, entry.folderName, syncedLive, setDefault);
+        if (completion) completion(YES, [NSString stringWithFormat:@"已绑定外部容器「%@」", name]);
+    } @finally {
+        if (scoped) [folderURL stopAccessingSecurityScopedResource];
+    }
+}
+
 + (BOOL)uninstallEntry:(LCATAppEntry *)entry deleteContainers:(BOOL)deleteContainers error:(NSError **)error {
     if (!entry.bundleURL || entry.isShared) return NO;
     NSFileManager *fm = NSFileManager.defaultManager;
