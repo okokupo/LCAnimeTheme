@@ -693,7 +693,7 @@ static NSString *LCATSafeString(id val) {
     @try {
         NSError *err = nil;
         NSArray *listing = [NSFileManager.defaultManager contentsOfDirectoryAtURL:folderURL includingPropertiesForKeys:nil options:0 error:&err];
-        if (!listing && err.code != NSCocoaErrorErrorCode) { if (completion) completion(NO, @"无法读取所选文件夹"); return; }
+        if (!listing) { if (completion) completion(NO, @"无法读取所选文件夹"); return; }   // any error means unreadable; NSCocoaErrorErrorCode is not a Foundation name
 
         NSString *folderName = folderURL.lastPathComponent;
         if (!LCATIsSafeRelativePath(folderName) || [folderName hasSuffix:@".app"]) {
