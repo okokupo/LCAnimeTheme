@@ -56,6 +56,14 @@ NS_ASSUME_NONNULL_BEGIN
 // Changes whenever an app is installed / replaced / removed / gets its metadata rewritten; drives the live refresh.
 + (NSString *)applicationsFingerprint;
 
+// LiveContainer builds its own in-memory app list once at launch (SwiftUI SharedModel.apps / hiddenApps) and has no
+// reload entry point at runtime, so uninstalls / visibility changes made here are not reflected by the stock list
+// until the process restarts. The launcher reads these to warn before switching to the stock list.
++ (void)noteNativeListStaleForUninstall;
++ (void)noteNativeListStaleForVisibilityChange;
++ (void)getNativeListStaleUninstallCount:(nullable NSInteger *)uninstalls visibilityChangeCount:(nullable NSInteger *)visibilityChanges;
++ (void)clearNativeListStale;
+
 // Fast & async icon provider (reuses LiveContainer's UIImage +generateIconForBundleURL:style:hasBorder:)
 + (BOOL)isDarkModeIconEnabled;
 + (nullable UIImage *)cachedNativeIconForEntry:(LCATAppEntry *)entry darkMode:(BOOL)darkMode;

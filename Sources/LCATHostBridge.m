@@ -14,6 +14,8 @@ static NSCache<NSString *, UIImage *> *LCATNativeIconCache = nil;
 static dispatch_queue_t LCATIconWorkQueue = nil;
 static NSLock *LCATAppInfoLock = nil;
 static NSHashTable<id> *LCATLiveAppInfos = nil;
+static NSInteger LCATNativeStaleUninstalls = 0;
+static NSInteger LCATNativeStaleVisibilityChanges = 0;
 
 typedef void * (*LCATRawInitIMP)(void *, SEL, __unsafe_unretained NSString *);
 static LCATRawInitIMP LCATOrigAppInfoInitIMP = NULL;
@@ -589,6 +591,8 @@ static NSArray<NSDictionary *> *LCATApplicationRoots(BOOL secondaryLC) {
         if (![data writeToURL:metaURL options:NSDataWritingAtomic error:error]) return NO;
     }
     entry.isHidden = hidden;
+    // Native changeAppVisibility moves the app between SharedModel.apps / hiddenApps; we only flipped the flag.
+    [self noteNativeListStaleForVisibilityChange];
     return YES;
 }
 
@@ -831,7 +835,28 @@ static NSArray<NSDictionary *> *LCATApplicationRoots(BOOL secondaryLC) {
             }
         }
     }
+    // Native uninstall also drops the app from SharedModel.apps / hiddenApps; we cannot reach that Swift array, so the
+    // stock list keeps a dead entry (bundle is gone) until LiveContainer is relaunched.
+    [self noteNativeListStaleForUninstall];
     return YES;
+}
+
++ (void)noteNativeListStaleForUninstall {
+    LCATNativeStaleUninstalls += 1;
+}
+
++ (void)noteNativeListStaleForVisibilityChange {
+    LCATNativeStaleVisibilityChanges += 1;
+}
+
++ (void)getNativeListStaleUninstallCount:(NSInteger *)uninstalls visibilityChangeCount:(NSInteger *)visibilityChanges {
+    if (uninstalls) *uninstalls = LCATNativeStaleUninstalls;
+    if (visibilityChanges) *visibilityChanges = LCATNativeStaleVisibilityChanges;
+}
+
++ (void)clearNativeListStale {
+    LCATNativeStaleUninstalls = 0;
+    LCATNativeStaleVisibilityChanges = 0;
 }
 
 + (void)syncCustomSortOrderToLiveContainerIfEnabled:(NSArray<LCATAppEntry *> *)orderedEntries {

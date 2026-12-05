@@ -172,7 +172,7 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
     [self.nativeButton setImage:[UIImage systemImageNamed:@"list.bullet"] forState:UIControlStateNormal];
     [self.nativeButton setTitle:@" 原版" forState:UIControlStateNormal];
     self.nativeButton.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    [self.nativeButton addTarget:self action:@selector(switchToNativeMode) forControlEvents:UIControlEventTouchUpInside];
+    [self.nativeButton addTarget:self action:@selector(requestNativeMode) forControlEvents:UIControlEventTouchUpInside];
     [self.headerGlassBar.contentView addSubview:self.nativeButton];
 
     self.layoutButton = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -1268,6 +1268,57 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
     [self suspendForBackgroundOrMultitask:NO];
 }
 
+- (void)requestNativeMode {
+    NSInteger uninstalls = 0, visibilityChanges = 0;
+    [LCATHostBridge getNativeListStaleUninstallCount:&uninstalls visibilityChangeCount:&visibilityChanges];
+    if (uninstalls == 0 && visibilityChanges == 0) {
+        [self switchToNativeMode];
+        return;
+    }
+
+    // The stock list is a launch-time snapshot of the app folders held by LiveContainer's own Swift model; a dylib
+    // cannot edit it. Uninstalled apps stay there as dead entries (bundle gone -> tapping hangs) until a relaunch.
+    NSMutableString *msg = [NSMutableString string];
+    if (uninstalls > 0) {
+        [msg appendFormat:@"主题里卸载的%@，原版列表里还会显示，点开会卡住。",
+         uninstalls == 1 ? @"应用" : [NSString stringWithFormat:@" %ld 个应用", (long)uninstalls]];
+    }
+    if (visibilityChanges > 0) {
+        [msg appendString:@"主题里的隐藏 / 取消隐藏，原版列表也还没跟上。"];
+    }
+    [msg appendString:@"LiveContainer 的原版列表只在启动时读取，重新打开后才会更新。"];
+
+    UIAlertController *al = [UIAlertController alertControllerWithTitle:@"原版列表需要刷新" message:msg preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [al addAction:[UIAlertAction actionWithTitle:@"退出 LiveContainer" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        [LCATHostBridge clearNativeListStale];
+        [weakSelf relaunchLiveContainer];
+    }]];
+    [al addAction:[UIAlertAction actionWithTitle:@"仍然切到原版" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [LCATHostBridge clearNativeListStale];
+        [weakSelf switchToNativeMode];
+    }]];
+    [al addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    // May be reached from a UIMenu action: let the menu finish dismissing first.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *presented = self.presentedViewController;
+        if (presented) {
+            [presented dismissViewControllerAnimated:NO completion:^{
+                if (!al.presentingViewController) [self presentViewController:al animated:YES completion:nil];
+            }];
+        } else if (!al.presentingViewController) {
+            [self presentViewController:al animated:YES completion:nil];
+        }
+    });
+}
+
+// The stock list is only rebuilt at process start, so "refresh" means quitting; iOS will not let an app relaunch itself.
+- (void)relaunchLiveContainer {
+    [NSUserDefaults.standardUserDefaults synchronize];
+    [[LCATHostBridge appGroupDefaults] synchronize];
+    exit(0);
+}
+
 - (void)returnFromNativeMode {
     LCATHapticImpact(UIImpactFeedbackStyleLight, 0.6);
     LCATSettingsStore *s = [LCATSettingsStore shared];
@@ -1290,12 +1341,14 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
                                        identifier:nil
                                           handler:^(UIAction *a) {
             LCATHapticSelection();
+            if (i == LCATLayoutModeNativeList) {
+                [weakSelf requestNativeMode];
+                return;
+            }
             LCATSettingsStore *st = [LCATSettingsStore shared];
             st.layoutMode = (LCATLayoutMode)i;
             [st saveAndNotify];
-            if (i != LCATLayoutModeNativeList) {
-                [LCATToastBannerView showInView:weakSelf.view symbolName:icons[(NSUInteger)i] message:[NSString stringWithFormat:@"已切换为%@", title]];
-            }
+            [LCATToastBannerView showInView:weakSelf.view symbolName:icons[(NSUInteger)i] message:[NSString stringWithFormat:@"已切换为%@", title]];
         }];
         act.state = (i == s.layoutMode) ? UIMenuElementStateOn : UIMenuElementStateOff;
         [actions addObject:act];
@@ -2416,12 +2469,13 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
 
 - (void)confirmUninstallEntry:(LCATAppEntry *)entry {
     UIAlertController *al = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"卸载「%@」？", entry.originalName]
-                                                                message:@"将删除该应用包。如需彻底清理钥匙串或管理多容器，建议使用原版列表。"
+                                                                message:@"将删除该应用包。原版列表要重新打开 LiveContainer 才会更新；如需清理钥匙串或管理多容器，建议使用原版列表。"
                                                          preferredStyle:UIAlertControllerStyleAlert];
     [al addAction:[UIAlertAction actionWithTitle:@"仅卸载应用（保留存档）" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         NSError *err = nil;
         if ([LCATHostBridge uninstallEntry:entry deleteContainers:NO error:&err]) {
             [self refreshApps];
+            [LCATToastBannerView showInView:self.view symbolName:@"trash" message:[NSString stringWithFormat:@"已卸载「%@」· 原版列表要重新打开 LiveContainer 才更新", entry.originalName]];
         } else {
             [self showAlertTitle:@"卸载失败" message:err.localizedDescription ?: @"删除失败"];
         }
@@ -2430,6 +2484,7 @@ static UITextField * _Nullable LCATFindNativeSearchTextField(UIView *view, UIVie
         NSError *err = nil;
         if ([LCATHostBridge uninstallEntry:entry deleteContainers:YES error:&err]) {
             [self refreshApps];
+            [LCATToastBannerView showInView:self.view symbolName:@"trash" message:[NSString stringWithFormat:@"已卸载「%@」· 原版列表要重新打开 LiveContainer 才更新", entry.originalName]];
         } else {
             [self showAlertTitle:@"卸载失败" message:err.localizedDescription ?: @"删除失败"];
         }
