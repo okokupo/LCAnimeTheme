@@ -190,7 +190,7 @@ static const NSInteger kLCATSecondaryBackdropTag = 0x4C434154;
 
 - (BOOL)shouldBeautifyNow {
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-    BOOL hostManaged = [ud boolForKey:@"LCUltimateBuiltInHostManaged"];
+    BOOL hostManaged = LCATIsBuiltInHostManaged();
     if (hostManaged &&
         [ud objectForKey:@"LCUltimateBuiltInAnimeThemeEnabled"] != nil &&
         ![ud boolForKey:@"LCUltimateBuiltInAnimeThemeEnabled"]) {

@@ -170,7 +170,7 @@ typedef NS_ENUM(NSInteger, LCATColorTarget) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"主题美化";
-    if ([NSUserDefaults.standardUserDefaults boolForKey:@"LCUltimateBuiltInHostManaged"]) {
+    if (LCATIsBuiltInHostManaged()) {
         self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"切回原版"
                                                                                  style:UIBarButtonItemStylePlain
                                                                                 target:self
@@ -374,7 +374,7 @@ typedef NS_ENUM(NSInteger, LCATColorTarget) {
         return c;
     }
     if (sec == 2) {
-        BOOL hostManaged = [NSUserDefaults.standardUserDefaults boolForKey:@"LCUltimateBuiltInHostManaged"];
+        BOOL hostManaged = LCATIsBuiltInHostManaged();
         if (row == 0) return [self valueCellTitle:(hostManaged ? @"应用展示布局模式（5 种）" : @"应用展示布局模式（6 种）") detail:[LCATSettingsStore nameForLayoutMode:s.layoutMode] colorDot:nil];
         if (row == 1) return [self sliderCellTitle:@"每行应用数量（网格/极简）" valueString:[NSString stringWithFormat:@"%ld 列", (long)s.columnsPerRow] value:(float)s.columnsPerRow min:2 max:6 tag:210];
         if (row == 2) return [self sliderCellTitle:@"应用图标大小" valueString:[NSString stringWithFormat:@"%d pt", (int)lround(s.iconSize)] value:(float)s.iconSize min:40 max:96 tag:211];
@@ -601,7 +601,7 @@ typedef NS_ENUM(NSInteger, LCATColorTarget) {
         }
     } else if (sec == 2) {
         if (row == 0) {
-            BOOL hostManaged = [NSUserDefaults.standardUserDefaults boolForKey:@"LCUltimateBuiltInHostManaged"];
+            BOOL hostManaged = LCATIsBuiltInHostManaged();
             NSInteger startIdx = hostManaged ? 1 : 0;
             NSMutableArray *names = [NSMutableArray array];
             for (NSInteger i = startIdx; i <= 5; i++) [names addObject:[LCATSettingsStore nameForLayoutMode:(LCATLayoutMode)i]];

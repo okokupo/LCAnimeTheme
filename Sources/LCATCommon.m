@@ -76,6 +76,29 @@ NSString *LCATLoadedDylibName(void) {
     return @"LCAnimeTheme.dylib";
 }
 
+static BOOL LCATHostBundleHasUltimateBuiltInModule(void) {
+    // A signed app bundle cannot change while the process runs, so probe the disk only once.
+    static BOOL present = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *frameworksPath = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        present = [fm fileExistsAtPath:[frameworksPath stringByAppendingPathComponent:@"LCAnimeTheme.dylib"]] ||
+                  [fm fileExistsAtPath:[frameworksPath stringByAppendingPathComponent:@"LCModHub.dylib"]];
+    });
+    return present;
+}
+
+BOOL LCATIsBuiltInHostManaged(void) {
+    if (![NSUserDefaults.standardUserDefaults boolForKey:@"LCUltimateBuiltInHostManaged"]) return NO;
+    // Ultimate-ThemeMod sets the flag on every launch and never clears it, and UserDefaults survive an in-place
+    // install of the vanilla Ultimate build over it. Host-managed mode needs the launcher that LiveContainer embeds
+    // itself, which only ships together with the bundled module (same lookup as LCBuiltInModulesManager
+    // animeThemeDylibURL / modHubDylibURL). Without that module the overlay has to mount on its own, otherwise the
+    // theme silently never appears.
+    return LCATHostBundleHasUltimateBuiltInModule();
+}
+
 BOOL LCATIsSafeRelativePath(NSString *path) {
     if (![path isKindOfClass:NSString.class] || path.length == 0 || path.length > 260) return NO;
     if ([path hasPrefix:@"/"] || [path hasPrefix:@"~"]) return NO;

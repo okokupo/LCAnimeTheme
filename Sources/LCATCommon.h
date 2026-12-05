@@ -23,6 +23,11 @@ FOUNDATION_EXPORT NSString *LCATLogFilePath(void);
 FOUNDATION_EXPORT void LCATLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 FOUNDATION_EXPORT NSString *LCATLoadedDylibName(void);
 
+// YES only when this LiveContainer host really embeds the Ultimate built-in theme module: the host-managed flag is
+// set AND the bundled module is present in the host bundle. The flag alone is not trusted: Ultimate-ThemeMod sets
+// it on every launch and never clears it, and it survives an in-place install of the vanilla Ultimate build over it.
+FOUNDATION_EXPORT BOOL LCATIsBuiltInHostManaged(void);
+
 // Strict path validation (blocks traversal, absolute paths, control chars)
 FOUNDATION_EXPORT BOOL LCATIsSafeRelativePath(NSString *path);
 FOUNDATION_EXPORT BOOL LCATIsAllowedThemePackExtension(NSString *ext);

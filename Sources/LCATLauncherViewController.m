@@ -28,7 +28,7 @@
 @end
 
 static BOOL LCATIsBuiltInHostManagedMode(void) {
-    return [NSUserDefaults.standardUserDefaults boolForKey:@"LCUltimateBuiltInHostManaged"];
+    return LCATIsBuiltInHostManaged();
 }
 
 static BOOL LCATIsNativeSearchField(UIView *view) {
