@@ -14,7 +14,17 @@
 #import "LCATThemePackManager.h"
 
 static BOOL LCATIsBuiltInHostManaged(void) {
-    return [NSUserDefaults.standardUserDefaults boolForKey:@"LCUltimateBuiltInHostManaged"];
+    if (![NSUserDefaults.standardUserDefaults boolForKey:@"LCUltimateBuiltInHostManaged"]) return NO;
+    // Ultimate-ThemeMod sets this flag on every launch and never clears it, and UserDefaults survive an in-place
+    // install of the vanilla Ultimate build over it. Host-managed mode needs the launcher that LiveContainer embeds
+    // itself, which only ships together with the bundled module (same lookup as LCBuiltInModulesManager
+    // animeThemeDylibURL / modHubDylibURL). Without that module the overlay has to mount on its own, otherwise the
+    // theme silently never appears.
+    NSString *frameworksPath = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if ([fm fileExistsAtPath:[frameworksPath stringByAppendingPathComponent:@"LCAnimeTheme.dylib"]]) return YES;
+    if ([fm fileExistsAtPath:[frameworksPath stringByAppendingPathComponent:@"LCModHub.dylib"]]) return YES;
+    return NO;
 }
 
 static BOOL LCATIsBuiltInThemeEnabled(void) {
