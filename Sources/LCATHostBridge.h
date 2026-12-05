@@ -120,8 +120,10 @@ NS_ASSUME_NONNULL_BEGIN
 // renamed or deleted. Two native side effects are kept on purpose: a folder whose LCContainerInfo.plist carries no
 // keychainGroupId gets that plist rewritten (appIdentifier becomes this app, a free keychain group is assigned), and
 // the first choice becomes the default container when the app has none. The result is mirrored into LiveContainer's
-// live LCAppInfo. addedCount may be NULL. Invalid requests, folders that are gone or already bound, the 128-container
-// limit and a missing free keychain group all fail before anything is written.
+// live LCAppInfo, and LCATNotifyNativeAppListChanged() follows. "Already bound" means stored in the app's
+// LCAppInfo.plist, the criterion of unusedContainers above, so data folders an earlier install of the same app left
+// behind can be bound back. Invalid requests, folders that are gone or already bound, the 128-container limit and a
+// missing free keychain group all fail before anything is written.
 + (BOOL)attachUnusedContainers:(NSArray<NSString *> *)folderNames
                        toEntry:(LCATAppEntry *)entry
                     addedCount:(nullable NSUInteger *)addedCount

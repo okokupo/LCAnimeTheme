@@ -2,6 +2,7 @@
 #import "LCATCommon.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <sys/stat.h>
 
 @implementation LCATAppEntry
 @end
@@ -38,14 +39,31 @@ typedef NS_ENUM(NSInteger, LCATUnusedContainerError) {
 // SharedModel.keychainAccessGroupCount: both the per-app container limit and the number of assignable keychain groups.
 static const NSUInteger LCATKeychainAccessGroupCount = 128;
 
+static const void *kLCATBundleFolderInodeKey = &kLCATBundleFolderInodeKey;
+
+// Identity of the bundle folder that is at this path right now; 0 when there is no readable directory there.
+static unsigned long long LCATBundleFolderInode(NSString *bundlePath) {
+    if (![bundlePath isKindOfClass:NSString.class] || bundlePath.length == 0) return 0;
+    struct stat st;
+    if (stat(bundlePath.fileSystemRepresentation, &st) != 0 || !S_ISDIR(st.st_mode)) return 0;
+    return (unsigned long long)st.st_ino;
+}
+
 // Raw void* trampoline preserves exact ARC +1 consumed/retained semantics of -initWithBundlePath:
 static void *LCATTrackedAppInfoInit(void *selfPtr, SEL _cmd, __unsafe_unretained NSString *bundlePath) {
     void *result = LCATOrigAppInfoInitIMP ? LCATOrigAppInfoInitIMP(selfPtr, _cmd, bundlePath) : selfPtr;
     if (result && LCATAppInfoLock && LCATLiveAppInfos) {
         __unsafe_unretained id obj = (__bridge id)result;
+        unsigned long long inode = LCATBundleFolderInode(bundlePath);
         [LCATAppInfoLock lock];
         [LCATLiveAppInfos addObject:obj];
         [LCATAppInfoLock unlock];
+        if (inode > 0) {
+            // Which physical bundle folder this object was made for. An app that is uninstalled and installed
+            // again lands at the same path as a *different* folder, so an object that outlives its install is
+            // told apart by this in +liveAppInfosMatchingEntry:. A folder that is only moved or renamed keeps it.
+            objc_setAssociatedObject(obj, kLCATBundleFolderInodeKey, @(inode), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
     }
     return result;
 }
@@ -147,13 +165,31 @@ static NSString *LCATSafeString(id val) {
     [LCATAppInfoLock lock];
     NSArray<id> *snapshot = LCATLiveAppInfos.allObjects;
     [LCATAppInfoLock unlock];
+    unsigned long long folderInode = 0;   // the folder at this path now; looked up on first use
+    NSUInteger leftovers = 0;
     for (id obj in snapshot) {
         NSString *bp = LCATSafeString(LCATSendId(obj, @"bundlePath"));
         if (bp.length == 0) continue;
         if ([bp.stringByStandardizingPath isEqualToString:targetRaw] ||
             [LCATCanonicalPath(bp) isEqualToString:targetCanon]) {
+            NSNumber *createdForInode = objc_getAssociatedObject(obj, kLCATBundleFolderInodeKey);
+            if ([createdForInode isKindOfClass:NSNumber.class]) {
+                if (folderInode == 0) folderInode = LCATBundleFolderInode(targetCanon);
+                // The app was uninstalled and installed again at the same path, but something (a view, a cache) still
+                // holds the LCAppInfo of its previous install. That object describes a bundle folder that no longer
+                // exists: read, it reports the previous install's data containers; written, one of its setters saves
+                // its old settings into the new app's LCAppInfo.plist. It is left alone.
+                if (folderInode > 0 && createdForInode.unsignedLongLongValue != folderInode) {
+                    leftovers++;
+                    continue;
+                }
+            }
             [matches addObject:obj];
         }
+    }
+    if (leftovers > 0) {
+        LCATLog(@"Skipped %lu LCAppInfo object(s) of a previous install of %@ (same bundle path, another folder)",
+                (unsigned long)leftovers, entry.folderName);
     }
     return matches;
 }
@@ -930,9 +966,9 @@ static void LCATAppendContainerList(id raw, NSMutableArray<NSDictionary *> *exis
     }
 }
 
-// One app's bound containers: the LCContainers stored on disk plus what LiveContainer holds in RAM (union by
-// folderName, disk order first). When there is no entry at all, a default folder is the app's only container, the same
-// legacy upgrade LCAppInfo.containers performs.
+// One app's bound containers: the LCContainers stored on disk plus the RAM lists handed in (union by folderName, disk
+// order first); pass @[] for the file alone, which is what "bound to this app" means. When there is no entry at all,
+// a default folder is the app's only container, the same legacy upgrade LCAppInfo.containers performs.
 static NSMutableArray<NSDictionary *> *LCATExistingContainers(NSDictionary *meta, NSArray<id> *liveInfos) {
     NSMutableArray<NSDictionary *> *existing = [NSMutableArray array];
     LCATAppendContainerList(meta[@"LCContainers"], existing);
@@ -1020,9 +1056,16 @@ static NSSet<NSString *> *LCATBoundContainerFolderNames(void) {
 
     NSURL *dataRoot = LCATPrivateDataRootURL();
     NSURL *metaURL = [entry.bundleURL URLByAppendingPathComponent:@"LCAppInfo.plist"];
-    NSMutableDictionary *meta = [LCATReadPlist(metaURL) mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSDictionary *fileMeta = LCATReadPlist(metaURL);
+    NSMutableDictionary *meta = [fileMeta mutableCopy] ?: [NSMutableDictionary dictionary];
     NSArray<id> *liveInfos = [self liveAppInfosMatchingEntry:entry];
-    NSMutableArray<NSDictionary *> *existing = LCATExistingContainers(meta, liveInfos);
+    // "Bound to this app" is what LCAppInfo.plist stores: the one criterion the picker used to leave a folder out of
+    // its list (LCATBoundContainerFolderNames reads the same key of the same files). LiveContainer's objects in RAM
+    // follow that file: they are brought in line after the write below and are not asked what the app is bound to.
+    // Asked, an object of the app's previous install (same bundle path) vetoed the data folders it still remembered,
+    // although no app on disk used them. Only a plist that cannot be read leaves the RAM list as the sole source.
+    BOOL fileIsTruth = (fileMeta != nil);
+    NSMutableArray<NSDictionary *> *existing = LCATExistingContainers(fileMeta, fileIsTruth ? @[] : liveInfos);
 
     // Validate the whole selection before anything is written.
     NSMutableSet<NSString *> *taken = [NSMutableSet set];
@@ -1039,6 +1082,8 @@ static NSSet<NSString *> *LCATBoundContainerFolderNames(void) {
         }
         if ([picked containsObject:folder]) continue;
         if ([taken containsObject:folder]) {
+            LCATLog(@"Unused container refused: %@ is stored for %@ in its LCAppInfo.plist",
+                    folder, entry.folderName);
             if (error) *error = LCATContainerError(LCATUnusedContainerErrorAlreadyBound, @"所选的数据文件夹已绑定到此应用");
             return NO;
         }
@@ -1144,7 +1189,7 @@ static NSSet<NSString *> *LCATBoundContainerFolderNames(void) {
     // one launched without an explicit choice. An empty string counts as no default (refreshContainersBeforeLaunch).
     NSString *firstFolder = picked.firstObject;
     BOOL setDefault = (LCATSafeString(meta[@"LCDataUUID"]).length == 0 &&
-                      LCATSafeString(LCATSendId(liveInfos.firstObject, @"dataUUID")).length == 0);
+                      (!fileIsTruth || LCATSafeString(LCATSendId(liveInfos.firstObject, @"dataUUID")).length == 0));
 
     BOOL syncedLive = NO;
     SEL setContainersSel = NSSelectorFromString(@"setContainerInfo:");
@@ -1177,6 +1222,9 @@ static NSSet<NSString *> *LCATBoundContainerFolderNames(void) {
     entry.containers = containers;
     if (setDefault) entry.dataUUID = firstFolder;
     if (addedCount) *addedCount = picked.count;
+    // Every write path here ends with this (LCATCommon.h): Ultimate reloads the file into its live LCAppInfo objects
+    // and refreshes the stock list at once. Also the safety net for an object skipped as a leftover by mistake.
+    LCATNotifyNativeAppListChanged();
     LCATLog(@"Attached %lu unused data container(s) to %@ (liveSync=%d, default=%d)", (unsigned long)picked.count, entry.folderName, syncedLive, setDefault);
     return YES;
 }
